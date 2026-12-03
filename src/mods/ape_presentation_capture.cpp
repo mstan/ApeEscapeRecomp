@@ -24,6 +24,7 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
+extern "C" uint64_t SDL_GetTicks(void);
 
 extern "C" int gte_geometry_correction_enabled(void);
 
@@ -127,6 +128,26 @@ bool gpu_capture = false;
 std::atomic<bool> live_enabled{false};
 std::atomic<uint64_t> live_frames{0},live_misses{0},live_cpu_ns{0},live_max_ns{0};
 std::atomic<uint64_t> live_prepared{0};
+// Test-build timing, reset every ~5 s window and printed as [interp-time].
+// The [interp] mean_ms is cumulative over the session and max_ms only counts
+// successful samples (it reads 0.00 in any window without one); these cover
+// every attempt, split by stage and by outcome.
+struct StageTime {
+    std::atomic<uint64_t> n{0},ns{0},max_ns{0};
+    void add(uint64_t v) {++n;ns+=v;if(v>max_ns.load())max_ns=v;}
+    void reset() {n=0;ns=0;max_ns=0;}
+};
+enum {T_SNAP_PLAY,T_SNAP_OTHER,T_SAMPLES,T_DRAWS,T_RENDER,
+      T_OK,T_FAIL_SCENE,T_FAIL_DRAW,T_FAIL_GPU,T_COUNT};
+StageTime interp_time[T_COUNT];
+std::atomic<uint64_t> interp_early[3]{}; // pair, phase, display binding (no work done)
+std::atomic<uint64_t> prepare_live_inner_ns{0}; // duration of the last prepare_live call
+extern "C" void psx_diag_frame_add_interp_ns(uint64_t ns); // runtime [frameslow] diagnostics
+inline uint64_t interp_now_ns() {
+    return uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count());
+}
+inline bool interp_phase_allowed(uint32_t phase) {return phase==3 || phase==2 || phase==4 || phase==5 || phase==6;}
 std::atomic<uint64_t> live_reasons[6]{};
 std::atomic<const char*> live_failure{""};
 bool reported_live_scene=false;
@@ -477,6 +498,17 @@ void finish(CPUState* cpu, uint32_t) {
     }
     capture_list(cpu->gpr[4]);
     if(gpu_capture)capture_ui(*writing);
+    {
+        // Submission rate per ~5 s window (each one queues a full-VRAM snapshot).
+        static uint64_t win=0,subs=0,drops_at=0;const uint64_t now=SDL_GetTicks();
+        if(!win)win=now;++subs;
+        if(now-win>=5000) {
+            std::fprintf(stderr,"[interp-rate] t=%.1fs submissions/s=%.1f snapshot_drops=%llu phase=%u packets=%zu\n",
+                now/1000.0,subs*1000.0/double(now-win),(unsigned long long)(gpu_dropped.load()-drops_at),
+                psx_mod_read_word(0x800F447Cu)&255,writing->packets.size());
+            std::fflush(stderr);win=now;subs=0;drops_at=gpu_dropped.load();
+        }
+    }
     writing->epoch=source_epoch;
     writing->phase=psx_mod_read_word(0x800F447Cu)&255;
     batches += writing->projected; rejected += writing->rejected;
@@ -486,9 +518,19 @@ void finish(CPUState* cpu, uint32_t) {
     if(gpu_capture) {
         Frame* completed=writing.release();writing=std::make_unique<Frame>();
         writing->clear(++serial);open=true;
+        // Snapshot cost (synchronous on Vulkan: forced batch flushes + pack + VRAM copy
+        // recording), split by whether this frame's phase can be interpolated at all.
+        const bool snap_play=interp_phase_allowed(completed->phase);
+        // On Vulkan the ready callback (gpu_frame_ready -> prepare_live) runs inside
+        // this call; prepare_live records its own duration so it is subtracted here.
+        prepare_live_inner_ns=0;
+        const uint64_t snap_t0=interp_now_ns();
         if(!psx_presentation_gpu_snapshot_async(gpu_frame_ready,completed)) {
             gpu_dropped_serial=completed->serial+1;++gpu_dropped;delete completed;
         }
+        const uint64_t snap_total=interp_now_ns()-snap_t0,inner=prepare_live_inner_ns.load();
+        interp_time[snap_play?T_SNAP_PLAY:T_SNAP_OTHER].add(snap_total>inner?snap_total-inner:0);
+        psx_diag_frame_add_interp_ns(snap_total); // whole interpolation cost of this submission (log only)
         return;
     }
     std::lock_guard<std::mutex> lock(published_mutex);
@@ -843,11 +885,17 @@ void subdivided(CPUState* cpu, uint32_t pc) {
     next_source+=4;++subdivision_vertices;
 }
 #include "ape_presentation_sample.inc"
+// Test-build diagnostics: which GP0 opcodes force the whole-image fallback.
+// unsupported = opcode the geometry builder does not handle; word_mismatch =
+// polygon opcode whose packet length differs from the expected word count.
+std::atomic<uint64_t> skipped_unsupported_ops[256]{};
+std::atomic<uint64_t> skipped_word_mismatch_ops[256]{};
 struct GeometryDraws {
     std::vector<PsxPresentationTriangle> triangles;
     std::vector<PsxPresentationMaterial> materials;
     uint32_t skipped=0,sampled_triangles=0;
     uint32_t resource_copies=0;
+    uint32_t stale_texture_reads=0;
     uint8_t skipped_ops[8]{};
     const char* error="";
 };
@@ -943,7 +991,12 @@ bool build_geometry_draws(const Frame& f,const GeometrySamples* geometry,Geometr
                     float((w[0]>>(k*8+3))&31)*color5;
                 vertices[j].color[3]=1;
             }
-            if(!valid_texture_reads(m)) {draws.error="in-frame texture feedback needs a later resource version";return false;}
+            // The snapshot precedes this submission's own VRAM copies, so the
+            // primitive samples the texel state left by the previous update.
+            // For a midpoint between that update and this one, that is the
+            // temporally nearer state; dropping the whole image instead
+            // returns the display to the native 30 Hz cadence.
+            if(!valid_texture_reads(m))++draws.stale_texture_reads;
             const uint32_t resource=uint32_t(materials.size());materials.push_back(m);
             const unsigned indices[2][3]={{0,1,2},{1,2,3}};
             for(unsigned j=0;j<2;++j) {
@@ -953,10 +1006,10 @@ bool build_geometry_draws(const Frame& f,const GeometrySamples* geometry,Geometr
             }
             continue;
         }
-        if((op&0xE0u)!=0x20u) { if(op!=0 && op!=1) {if(skipped<8)draws.skipped_ops[skipped]=uint8_t(op);++skipped;}continue; }
+        if((op&0xE0u)!=0x20u) { if(op!=0 && op!=1) {if(skipped<8)draws.skipped_ops[skipped]=uint8_t(op);++skipped;++skipped_unsupported_ops[op&255];}continue; }
         const bool texture=(op&4)!=0,shaded=(op&16)!=0;
         const unsigned n=(op&8)?4:3,stride=1+unsigned(texture)+unsigned(shaded);
-        if(p.words!=n*stride+unsigned(!shaded)) { ++skipped;continue; }
+        if(p.words!=n*stride+unsigned(!shaded)) { ++skipped;++skipped_word_mismatch_ops[op&255];continue; }
         PsxPresentationMaterial material{};material.texture_version=f.texture_version;
         material.filter=f.filter;
         material.texture_window=env.texture_window;
@@ -993,7 +1046,12 @@ bool build_geometry_draws(const Frame& f,const GeometrySamples* geometry,Geometr
                 }
             }
         }
-        if(!valid_texture_reads(material)) {draws.error="in-frame texture feedback needs a later resource version";return false;}
+        // The snapshot precedes this submission's own VRAM copies, so the
+            // primitive samples the texel state left by the previous update.
+            // For a midpoint between that update and this one, that is the
+            // temporally nearer state; dropping the whole image instead
+            // returns the display to the native 30 Hz cadence.
+            if(!valid_texture_reads(material))++draws.stale_texture_reads;
         const uint32_t resource=uint32_t(materials.size());materials.push_back(material);
         const unsigned indices[2][3]={{0,1,2},{1,2,3}};
         for(unsigned j=0;j<(n==4?2u:1u);++j) {
@@ -1028,11 +1086,47 @@ bool build_geometry_draws(const Frame& f,const GeometrySamples* geometry,Geometr
     if(skipped) {draws.error="unsupported native command requires whole-image fallback";return false;}
     return true;
 }
+// Periodic stderr report: the release debug server is compiled out, so the
+// per-reason counters would otherwise be invisible to players and testers.
+struct FailureTally { const char* reason; uint64_t count; };
+FailureTally failure_tally[24]{};
+uint64_t report_calls=0;
+void tally_failure(const char* reason) {
+    if(!reason || !*reason)return;
+    for(auto& t:failure_tally) {
+        if(t.reason==reason || (t.reason && !std::strcmp(t.reason,reason))) {++t.count;return;}
+        if(!t.reason) {t.reason=reason;t.count=1;return;}
+    }
+}
+void report_live() {
+    if(++report_calls%150)return;
+    std::fprintf(stderr,"[interp] max_ms=%.2f mean_ms=%.2f ",double(live_max_ns.load())/1e6,
+        live_prepared.load()?double(live_cpu_ns.load())/live_prepared.load()/1e6:0.0);live_max_ns=0;
+    std::fprintf(stderr,"shown=%llu missed=%llu prepared=%llu reasons pair=%llu binding=%llu scene=%llu draw=%llu gpu=%llu"
+        " | camera authored=%llu authored_residual->generic=%llu authored_other->generic=%llu generic=%llu row_fail=%llu pose_fail=%llu lens_fail=%llu |",
+        (unsigned long long)live_frames.load(),(unsigned long long)live_misses.load(),(unsigned long long)live_prepared.load(),
+        (unsigned long long)live_reasons[1].load(),(unsigned long long)live_reasons[2].load(),(unsigned long long)live_reasons[3].load(),
+        (unsigned long long)live_reasons[4].load(),(unsigned long long)live_reasons[5].load(),
+        (unsigned long long)camera_outcomes[0].load(),(unsigned long long)camera_outcomes[1].load(),(unsigned long long)camera_outcomes[2].load(),
+        (unsigned long long)camera_outcomes[3].load(),(unsigned long long)camera_outcomes[4].load(),(unsigned long long)camera_outcomes[5].load(),
+        (unsigned long long)camera_outcomes[6].load());
+    for(const auto& t:failure_tally)if(t.reason)std::fprintf(stderr," \"%s\"=%llu",t.reason,(unsigned long long)t.count);
+    // Cumulative per-opcode skip counts (hex GP0 opcode = packets skipped).
+    std::fputs(" | skipped_unsupported",stderr);
+    for(unsigned i=0;i<256;++i)if(const auto c=skipped_unsupported_ops[i].load())std::fprintf(stderr," %02X=%llu",i,(unsigned long long)c);
+    std::fputs(" | skipped_word_mismatch",stderr);
+    for(unsigned i=0;i<256;++i)if(const auto c=skipped_word_mismatch_ops[i].load())std::fprintf(stderr," %02X=%llu",i,(unsigned long long)c);
+    std::fputc('\n',stderr);std::fflush(stderr);
+}
 uint64_t render_live_sample(const Frame& old, const Frame& now, double alpha) {
     const auto start=std::chrono::steady_clock::now();
+    const uint64_t t0=interp_now_ns();
     GeometrySamples samples;GeometryDraws draws;
-    if(!geometry_samples(old,now,alpha,samples) || !samples.paired) {
-        live_failure=samples.error;++live_reasons[3];
+    const bool sampled_ok=geometry_samples(old,now,alpha,samples) && samples.paired;
+    const uint64_t t1=interp_now_ns();interp_time[T_SAMPLES].add(t1-t0); // camera/transform + vertex sampling
+    if(!sampled_ok) {
+        interp_time[T_FAIL_SCENE].add(t1-t0);
+        live_failure=samples.error;tally_failure(live_failure.load());++live_reasons[3];
         if(!reported_live_scene) {
             reported_live_scene=true;
             std::fprintf(stderr,"Ape presentation source %llu/%llu: %s; camera old/new/lens",
@@ -1044,29 +1138,75 @@ uint64_t render_live_sample(const Frame& old, const Frame& now, double alpha) {
         }
         return 0;
     }
-    if(!build_geometry_draws(now,&samples,draws) || !draws.sampled_triangles) {
-        live_failure=draws.error;++live_reasons[4];return 0;
+    const bool drawn_ok=build_geometry_draws(now,&samples,draws) && draws.sampled_triangles;
+    const uint64_t t2=interp_now_ns();interp_time[T_DRAWS].add(t2-t1); // interpolated geometry build
+    if(!drawn_ok) {
+        interp_time[T_FAIL_DRAW].add(t2-t0);
+        live_failure=draws.error;tally_failure(live_failure.load());++live_reasons[4];return 0;
     }
-    if(!psx_presentation_gpu_render(draws.triangles.data(),uint32_t(draws.triangles.size()),
-        draws.materials.data(),uint32_t(draws.materials.size()))) {live_failure="GPU render";++live_reasons[5];return 0;}
+    const bool rendered_ok=psx_presentation_gpu_render(draws.triangles.data(),uint32_t(draws.triangles.size()),
+        draws.materials.data(),uint32_t(draws.materials.size()))!=0;
+    const uint64_t t3=interp_now_ns();interp_time[T_RENDER].add(t3-t2); // Vulkan command recording + submit
+    if(!rendered_ok) {interp_time[T_FAIL_GPU].add(t3-t0);live_failure="GPU render";tally_failure(live_failure.load());++live_reasons[5];return 0;}
+    interp_time[T_OK].add(t3-t0);
     const auto elapsed=uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
         std::chrono::steady_clock::now()-start).count());
     live_cpu_ns+=elapsed;if(elapsed>live_max_ns.load())live_max_ns=elapsed;
     ++live_prepared;live_failure="";
     return psx_presentation_gpu_output_version();
 }
+void report_interp_time() {
+    static uint64_t win_ms=0;const uint64_t now_ms=SDL_GetTicks();
+    if(!win_ms)win_ms=now_ms;
+    if(now_ms-win_ms<5000)return;
+    const double secs=double(now_ms-win_ms)/1000.0;win_ms=now_ms;
+    static const char* names[T_COUNT]={"snap_play","snap_other","samples","draws","render",
+                                        "ok","fail_scene","fail_draw","fail_gpu"};
+    std::fprintf(stderr,"[interp-time] t=%.1fs",now_ms/1000.0);
+    for(unsigned i=0;i<T_COUNT;++i) {
+        auto& s=interp_time[i];const uint64_t n=s.n.load(),ns=s.ns.load();
+        // n, total ms per second of wall time, mean ms, max ms
+        std::fprintf(stderr," %s=%llu/%.1fms/s/%.2f/%.2f",names[i],(unsigned long long)n,
+            double(ns)/1e6/secs,n?double(ns)/n/1e6:0.0,double(s.max_ns.load())/1e6);
+        s.reset();
+    }
+    std::fprintf(stderr," early pair=%llu phase=%llu binding=%llu\n",(unsigned long long)interp_early[0].exchange(0),
+        (unsigned long long)interp_early[1].exchange(0),(unsigned long long)interp_early[2].exchange(0));
+    std::fflush(stderr);
+}
 void prepare_live() {
+    // Own duration, read by submit() to separate snapshot time from preparation.
+    struct InnerTimer {uint64_t t0=interp_now_ns();~InnerTimer(){prepare_live_inner_ns=interp_now_ns()-t0;}} inner_timer;
+    report_live();
+    report_interp_time();
+    {
+        // Phase transitions, timestamped, to map phase codes to what is on screen.
+        static uint32_t last_phase=~0u;
+        const Frame* f=published.get();
+        if(f && f->phase!=last_phase) {
+            const double t=SDL_GetTicks()/1000.0;
+            std::fprintf(stderr,"[interp] t=%.1fs phase %u -> %u\n",t,last_phase,f->phase);std::fflush(stderr);
+            last_phase=f->phase;
+        }
+    }
     prepared_geometry={};
     const Frame* old=previous_gpu_frame.get(),*now=published.get();
     if(!old || !now || !old->texture_version || !now->texture_version ||
         old->serial+1!=now->serial || old->epoch!=now->epoch || now->serial+1<=gpu_dropped_serial.load() ||
         old->rejected || old->overflow || old->invalid_list || now->rejected || now->overflow || now->invalid_list) {
-        live_failure="pair";++live_reasons[1];return;
+        live_failure="pair";tally_failure(live_failure.load());++live_reasons[1];++interp_early[0];return;
     }
-    if(old->phase!=3 || now->phase!=3) {live_failure="phase";return;}
+    // 3 is in-level play; 2/4/5/6 keep the same 3D scene (area doorways and
+    // in-level menus). Title, stage select, loads and flyover stay native.
+    const auto interpolated_phase=[](uint32_t phase) {return phase==3 || phase==2 || phase==4 || phase==5 || phase==6;};
+    if(!interpolated_phase(old->phase) || !interpolated_phase(now->phase)) {
+        static char phase_names[256][16];const unsigned value=!interpolated_phase(now->phase)?now->phase&255:old->phase&255;
+        if(!phase_names[value][0])std::snprintf(phase_names[value],sizeof phase_names[value],"phase %u",value);
+        live_failure="phase";tally_failure(phase_names[value]);++interp_early[1];return;
+    }
     const auto& a=old->environment.area;const auto& b=now->environment.area;
     if((a.left==b.left && a.top==b.top) || a.right-a.left!=b.right-b.left || a.bottom-a.top!=b.bottom-b.top) {
-        live_failure="display binding";++live_reasons[2];return;
+        live_failure="display binding";tally_failure(live_failure.load());++live_reasons[2];++interp_early[2];return;
     }
     const uint64_t version = render_live_sample(*old, *now, .5);
     if (!version) return;

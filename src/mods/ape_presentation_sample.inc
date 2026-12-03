@@ -61,51 +61,76 @@ bool inverse_linear(const double m[9],double out[9]) {
     for(unsigned i=0;i<9;++i){out[i]=cof[i]/det;if(!std::isfinite(out[i]))return false;}
     return true;
 }
-bool frame_camera(const Batch& ref,PsxPresentationCamera& camera) {
+// Camera qualification outcome counters (reported periodically to stderr).
+// 0 authored ok, 1 authored residual -> generic, 2 authored other -> generic,
+// 3 generic ok, 4 generic row-length fail, 5 generic pose fail, 6 lens/validity fail
+std::atomic<uint64_t> camera_outcomes[7]{};
+bool authored_camera(const Batch& ref,const double linear[9],const double translation[3],
+    const double lens[3],PsxPresentationCamera& camera,bool& residual_fail) {
+    // Preserve the exact native optical centre and linear projection.
+    // Only orientation comes from the original authored look vector.
+    residual_fail=false;
+    double inverse[9];if(!inverse_linear(linear,inverse))return false;
+    camera.pose=ref.authored_camera;
+    for(unsigned row=0;row<3;++row) {
+        double residual=translation[row];
+        for(unsigned col=0;col<3;++col)residual+=linear[row*3+col]*ref.authored_camera.position[col];
+        // Original rotate/translate and diagonal-lens composition each
+        // truncate once. This is their derived error bound, not a pose fit.
+        if(std::abs(residual)>1+1/lens[row]+1e-8) {residual_fail=true;return false;}
+        camera.pose.position[row]=0;
+        for(unsigned col=0;col<3;++col)camera.pose.position[row]-=inverse[row*3+col]*translation[col];
+    }
+    PsxPresentationPose basis=camera.pose;
+    for(double& value:basis.position)value=0;
+    for(unsigned col=0;col<3;++col) {
+        double unit[3]={},axis[3];unit[col]=1;
+        if(!psx_presentation_pose_point(&basis,unit,0,axis))return false;
+        for(unsigned row=0;row<3;++row) {
+            camera.view_linear[row*3+col]=0;
+            for(unsigned k=0;k<3;++k)camera.view_linear[row*3+col]+=linear[row*3+k]*axis[k];
+        }
+    }
+    camera.flags=PSX_PRESENTATION_CAMERA_VIEW_LINEAR;
+    return true;
+}
+bool frame_camera(const Batch& ref,PsxPresentationCamera& camera,bool force_generic=false) {
     PsxPresentationPose world_to_view{};
     double lens[3],linear[9],translation[3];
-    if(!camera_lens(ref,lens) || !(ref.presentation_valid&1))return false;
+    if(!camera_lens(ref,lens) || !(ref.presentation_valid&1)) {++camera_outcomes[6];return false;}
     for(unsigned i=0;i<9;++i)
         linear[i]=double(int16_t(ref.camera[i/2]>>((i&1)*16)))/4096.0/lens[i/3];
     for(unsigned i=0;i<3;++i)translation[i]=int32_t(ref.camera[5+i])/lens[i];
-    if(ref.authored_camera_valid) {
-        // Preserve the exact native optical centre and linear projection.
-        // Only orientation comes from the original authored look vector.
-        double inverse[9];if(!inverse_linear(linear,inverse))return false;
-        camera.pose=ref.authored_camera;
-        for(unsigned row=0;row<3;++row) {
-            double residual=translation[row];
-            for(unsigned col=0;col<3;++col)residual+=linear[row*3+col]*ref.authored_camera.position[col];
-            // Original rotate/translate and diagonal-lens composition each
-            // truncate once. This is their derived error bound, not a pose fit.
-            if(std::abs(residual)>1+1/lens[row]+1e-8)return false;
-            camera.pose.position[row]=0;
-            for(unsigned col=0;col<3;++col)camera.pose.position[row]-=inverse[row*3+col]*translation[col];
+    bool authored=false;
+    if(ref.authored_camera_valid && !force_generic) {
+        bool residual_fail=false;
+        authored=authored_camera(ref,linear,translation,lens,camera,residual_fail);
+        if(authored)++camera_outcomes[0];
+        else {
+            // The authored look-at no longer describes this native matrix
+            // (stale constructor, shake, or a camera built elsewhere). The
+            // native matrix itself is still a valid rigid view: use it
+            // directly rather than discarding the whole intermediate frame.
+            ++camera_outcomes[residual_fail?1:2];
+            camera={};
         }
-        PsxPresentationPose basis=camera.pose;
-        for(double& value:basis.position)value=0;
-        for(unsigned col=0;col<3;++col) {
-            double unit[3]={},axis[3];unit[col]=1;
-            if(!psx_presentation_pose_point(&basis,unit,0,axis))return false;
-            for(unsigned row=0;row<3;++row) {
-                camera.view_linear[row*3+col]=0;
-                for(unsigned k=0;k<3;++k)camera.view_linear[row*3+col]+=linear[row*3+k]*axis[k];
-            }
-        }
-        camera.flags=PSX_PRESENTATION_CAMERA_VIEW_LINEAR;
-    } else {
+    }
+    if(!authored) {
         // View rows are independently normalized camera basis axes. Removing
         // their bounded Q12 length error must precede rigid TRS conversion;
         // treating that row error as object-style column scale creates shear.
         for(unsigned row=0;row<3;++row) {
             const double length=std::hypot(std::hypot(linear[row*3],linear[row*3+1]),linear[row*3+2]);
-            if(!std::isfinite(length) || std::abs(length-1)>16.0/4096.0)return false;
+            // Rows are re-normalized right here; the strict 16-unit bound only
+            // rejected cameras whose Q12 construction rounded a little further.
+            if(!std::isfinite(length) || std::abs(length-1)>64.0/4096.0) {++camera_outcomes[4];return false;}
             for(unsigned col=0;col<3;++col)linear[row*3+col]/=length;
             translation[row]/=length;
         }
-        if(!psx_presentation_pose_from_matrix(&world_to_view,linear,translation,1))return false;
+        if(!psx_presentation_pose_from_matrix(&world_to_view,linear,translation,1)) {++camera_outcomes[5];return false;}
         const double origin[3]={0,0,0};
-        if(!psx_presentation_pose_point(&world_to_view,origin,1,camera.pose.position))return false;
+        if(!psx_presentation_pose_point(&world_to_view,origin,1,camera.pose.position)) {++camera_outcomes[5];return false;}
+        ++camera_outcomes[3];
         camera.pose.rotation[0]=world_to_view.rotation[0];
         for(unsigned i=1;i<4;++i)camera.pose.rotation[i]=-world_to_view.rotation[i];
         for(unsigned i=0;i<3;++i)camera.pose.scale[i]=1;
@@ -212,6 +237,27 @@ bool geometry_samples(const Frame& old_frame,const Frame& new_frame,double alpha
     PsxPresentationCamera old_camera{},new_camera{};
     if(!frame_camera(*a,old_camera))return fail("old camera is not a qualified rigid transform");
     if(!frame_camera(*b,new_camera))return fail("new camera is not a qualified rigid transform");
+    if(old_camera.flags!=new_camera.flags) {
+        // One side used the authored look-at and the other the native matrix.
+        // Blend like with like: both from their native matrices.
+        old_camera={};new_camera={};
+        if(!frame_camera(*a,old_camera,true))return fail("old camera is not a qualified rigid transform");
+        if(!frame_camera(*b,new_camera,true))return fail("new camera is not a qualified rigid transform");
+    }
+    {
+        // Camera cut guard: a jump this large in one 30 Hz update is a cut
+        // (doorway, respawn, scripted camera), not motion to blend through.
+        double distance=0,dot=0;
+        for(unsigned i=0;i<3;++i) {const double d=new_camera.pose.position[i]-old_camera.pose.position[i];distance+=d*d;}
+        double na=0,nb=0;
+        for(unsigned i=0;i<4;++i) {
+            dot+=old_camera.pose.rotation[i]*new_camera.pose.rotation[i];
+            na+=old_camera.pose.rotation[i]*old_camera.pose.rotation[i];nb+=new_camera.pose.rotation[i]*new_camera.pose.rotation[i];
+        }
+        if(na>0 && nb>0)dot/=std::sqrt(na*nb);
+        const double turn=2*std::acos(std::min(1.0,std::abs(dot)));
+        if(std::sqrt(distance)>1536 || turn>0.7854)return fail("camera cut");
+    }
     double old_inverse[9]={1,0,0,0,1,0,0,0,1},new_inverse[9]={1,0,0,0,1,0,0,0,1};
     if((old_camera.flags && !inverse_linear(old_camera.view_linear,old_inverse)) ||
         (new_camera.flags && !inverse_linear(new_camera.view_linear,new_inverse)))return fail("singular camera view adjustment");
