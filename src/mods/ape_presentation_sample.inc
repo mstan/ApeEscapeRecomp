@@ -376,13 +376,25 @@ struct FastFrame {
     const Frame* frame=nullptr;uint64_t serial=0,epoch=0;size_t batch_count=0,packet_count=0;
     uint64_t used=0;
     const Batch* ref=nullptr;
-    std::unordered_map<uint64_t,const Batch*> sources; // first batch per source, as camera_reference
+    // (source, batch index) sorted: the first batch per source = what camera_reference's and
+    // geometry_samples' unordered_maps hold (emplace keeps the first). Usually already in order.
+    std::vector<std::pair<uint64_t,uint32_t>> sources;
+    std::vector<uint8_t> required; // per batch index, for the first batch of each source
+    const Batch* find(uint64_t source) const {
+        const auto it=std::lower_bound(sources.begin(),sources.end(),std::make_pair(source,uint32_t(0)));
+        return it!=sources.end() && it->first==source ? &frame->batches[it->second] : nullptr;
+    }
     std::vector<VertexKey> keys;  // unique keys in std::map order (= vertex_map iteration order)
     std::vector<VertexRef> refs;  // per key slot: first batch/corner, ambiguity
     std::vector<FastEmit> emits;  // every admitted (batch, corner) in vertex_map insertion order
     std::vector<uint64_t> derived_tokens; // subdivision sources (what sample_derived can insert)
     bool objects_valid=false;PsxPresentationCamera objects_camera{};double objects_inverse[9]{};
     std::vector<FastObject> objects; // source_object result per slot for objects_camera
+    // Per batch (index in frame->batches): matrix_pose(world_root) and camera_lens() results,
+    // shared by every vertex of the batch. state bit0/1 = pose known/ok, bit2/3 = lens known/ok.
+    std::vector<uint8_t> batch_state;
+    std::vector<PsxPresentationPose> batch_pose;
+    struct Lens3 {double v[3];};std::vector<Lens3> batch_lens;
     bool matches(const Frame& f) const {
         return frame==&f && serial==f.serial && epoch==f.epoch && batch_count==f.batches.size() && packet_count==f.packets.size();
     }
@@ -393,25 +405,37 @@ void fast_frame_build(FastFrame& w,const Frame& f) {
     w.frame=&f;w.serial=f.serial;w.epoch=f.epoch;w.batch_count=f.batches.size();w.packet_count=f.packets.size();
     w.ref=nullptr;w.sources.clear();w.keys.clear();w.refs.clear();w.emits.clear();w.derived_tokens.clear();
     w.objects_valid=false;w.objects.clear();
-    // camera_reference(), with the source map kept for sample_derived.
-    w.sources.reserve(f.batches.size()*2);
-    for(const auto& batch:f.batches)w.sources.emplace(batch.source,&batch);
+    w.batch_state.assign(f.batches.size(),0);w.batch_pose.resize(f.batches.size());w.batch_lens.resize(f.batches.size());
+    // camera_reference(), with the source table kept for sample_derived.
+    w.sources.resize(f.batches.size());
+    for(size_t i=0;i<f.batches.size();++i)w.sources[i]={f.batches[i].source,uint32_t(i)};
+    if(!std::is_sorted(w.sources.begin(),w.sources.end()))std::sort(w.sources.begin(),w.sources.end());
     {
-        std::unordered_set<uint64_t> required;
+        // A batch is required when a packet token (or a required subdivision's parent) equals
+        // its source; marking the first batch of that source is the same membership test.
+        w.required.assign(f.batches.size(),0);
         std::vector<uint64_t> pending;
         for(const auto& packet:f.packets)for(uint64_t token:packet.source)
             if(token)pending.push_back(token&~uint64_t(3));
         while(!pending.empty()) {
             const uint64_t id=pending.back();pending.pop_back();
-            if(!required.insert(id).second)continue;
-            const auto found=w.sources.find(id);
-            if(found!=w.sources.end() && found->second->kind==Subdivision)
-                for(uint64_t token:found->second->parents)if(token)pending.push_back(token&~uint64_t(3));
+            const Batch* found=w.find(id);
+            if(!found)continue;
+            uint8_t& mark=w.required[size_t(found-f.batches.data())];
+            if(mark)continue;
+            mark=1;
+            if(found->kind==Subdivision)
+                for(uint64_t token:found->parents)if(token)pending.push_back(token&~uint64_t(3));
         }
         for(const auto& batch:f.batches)
-            if(batch.root_domain==1 && batch.lifetime && required.count(batch.source)) {w.ref=&batch;break;}
+            if(batch.root_domain==1 && batch.lifetime) {
+                const Batch* first=w.find(batch.source);
+                if(first && w.required[size_t(first-f.batches.data())]) {w.ref=&batch;break;}
+            }
     }
-    for(const auto& entry:w.sources)if(entry.second->kind==Subdivision)w.derived_tokens.push_back(entry.first);
+    for(size_t i=0;i<w.sources.size();++i)
+        if((!i || w.sources[i-1].first!=w.sources[i].first) && f.batches[w.sources[i].second].kind==Subdivision)
+            w.derived_tokens.push_back(w.sources[i].first);
     if(!w.ref)return;
     const Batch& ref=*w.ref;
     // vertex_map(): same admission and first-wins/ambiguity rules, sorted vector instead of std::map.
@@ -450,13 +474,51 @@ FastFrame& fast_frame(const Frame& f,const FastFrame* keep) {
     fast_frame_build(*victim,f);victim->used=fast_clock;return *victim;
 }
 // source_object() for every slot of a frame under one camera (kept until the camera differs).
+// source_object() with the per-batch matrix_pose/camera_lens results cached; same order of checks.
+bool fast_source_object(FastFrame& w,const VertexRef& source,const PsxPresentationCamera& camera,const double inverse_view[9],
+    PsxPresentationObject& object,PsxPresentationVertex& vertex) {
+    if(source.ambiguous)return false;
+    const Batch& b=*source.batch;const unsigned corner=source.corner;
+    const size_t index=size_t(&b-w.frame->batches.data());uint8_t& state=w.batch_state[index];
+    object={};object.lifetime=b.lifetime;
+    object.topology=uint64_t(b.asset)<<32 | b.bone;
+    object.pose.rotation[0]=1;for(unsigned i=0;i<3;++i)object.pose.scale[i]=1;
+    if(b.root_domain) {
+        if(!(state&1)) {
+            PsxPresentationPose pose=object.pose;
+            state|=1|(matrix_pose(b.world_root,false,pose)?2:0);w.batch_pose[index]=pose;
+        }
+        if(!(state&2))return false;
+        object.pose=w.batch_pose[index];
+    } else object.flags|=PSX_PRESENTATION_NATIVE;
+    if(!b.lifetime)object.flags|=PSX_PRESENTATION_NATIVE;
+    const int16_t input[3]={int16_t(b.input[corner*2]),int16_t(b.input[corner*2]>>16),int16_t(b.input[corner*2+1])};
+    double view[3],world[3],local[3];
+    if(!(state&4)) {double lens[3];state|=4|(camera_lens(b,lens)?8:0);for(unsigned i=0;i<3;++i)w.batch_lens[index].v[i]=lens[i];}
+    if(!(state&8))return false;
+    const double* lens=w.batch_lens[index].v;
+    for(unsigned row=0;row<3;++row) {
+        view[row]=int32_t(b.matrix[5+row]);
+        for(unsigned col=0;col<3;++col) {
+            const unsigned index=row*3+col;
+            view[row]+=double(int16_t(b.matrix[index/2]>>((index&1)*16)))*input[col]/4096.0;
+        }
+        view[row]/=lens[row];
+    }
+    double calibrated[3]={};
+    for(unsigned row=0;row<3;++row)for(unsigned col=0;col<3;++col)
+        calibrated[row]+=inverse_view[row*3+col]*view[col];
+    if(!psx_presentation_pose_point(&camera.pose,calibrated,0,world) ||
+        !psx_presentation_pose_point(&object.pose,world,1,local))return false;
+    vertex={};for(unsigned k=0;k<3;++k)vertex.position[k]=local[k];vertex.rgba=0xFFFFFFFFu;
+    object.vertex_count=3;return true;
+}
 void fast_objects(FastFrame& w,const PsxPresentationCamera& camera,const double inverse[9]) {
     if(w.objects_valid && same_camera(w.objects_camera,w.objects_inverse,camera,inverse))return;
-    w.objects.assign(w.keys.size(),FastObject{});
+    w.objects.resize(w.keys.size());
     for(size_t slot=0;slot<w.keys.size();++slot) {
-        FastObject& out=w.objects[slot];PsxPresentationVertex vertices[3];
-        out.ok=source_object(w.refs[slot],camera,inverse,0,out.object,vertices);
-        if(out.ok) {out.vertex=vertices[0];out.object.vertices=nullptr;}
+        FastObject& out=w.objects[slot];
+        out.ok=fast_source_object(w,w.refs[slot],camera,inverse,out.object,out.vertex);
     }
     w.objects_camera=camera;std::memcpy(w.objects_inverse,inverse,sizeof w.objects_inverse);w.objects_valid=true;
 }
@@ -576,6 +638,28 @@ void fast_pair_build(FastPair& p,const Frame& old_frame,const Frame& new_frame) 
     p.objects=next-1;p.b=b;p.frame=&nf;
     split.lap(S_SCENE);
 }
+// sample_derived() with the frame's sorted source table instead of an unordered_map.
+bool fast_sample_derived(uint64_t token,const FastFrame& frame,GeometrySamples& result,unsigned depth=0) {
+    if(result.vertices.count(token))return true;
+    if(depth>8 || (token&3))return false;
+    const Batch* found=frame.find(token);
+    if(!found || found->kind!=Subdivision)return false;
+    const Batch& edge=*found;
+    for(uint64_t parent:edge.parents)if(!fast_sample_derived(parent,frame,result,depth+1))return false;
+    const auto a=result.vertices.at(edge.parents[0]),b=result.vertices.at(edge.parents[1]);
+    if(a.view[2]<=0 || b.view[2]<=0)return false;
+    const double za=std::max(164.0,a.view[2]),zb=std::max(164.0,b.view[2]);
+    PsxPresentationSample out{};out.view[2]=(za+zb)*.5;
+    for(unsigned k=0;k<2;++k)out.view[k]=(a.view[k]*za/a.view[2]+b.view[k]*zb/b.view[2])*.5;
+    const double ax=a.view[0]/a.view[2],bx=b.view[0]/b.view[2];
+    const double ay=a.view[1]/a.view[2],by=b.view[1]/b.view[2];
+    const int bias_x=edge.edge_style==1 ? ay<by : edge.edge_style==2 ? by<ay : 0;
+    const int bias_y=edge.edge_style==1 ? bx<ax : edge.edge_style==2 ? ax<bx : 0;
+    out.view[0]+=bias_x*out.view[2]/result.camera.focal_x;
+    out.view[1]+=bias_y*out.view[2]/result.camera.focal_y;
+    out.interpolated=a.interpolated && b.interpolated;
+    result.vertices.emplace(token,out);++result.derived;return true;
+}
 // Returns the pair's persistent samples (valid until the next call); result->error on failure.
 bool fast_geometry_samples(const Frame& old_frame,const Frame& new_frame,double alpha,const GeometrySamples*& out) {
     FastPair& p=fast_pair;
@@ -621,7 +705,7 @@ bool fast_geometry_samples(const Frame& old_frame,const Frame& new_frame,double 
     }
     if(!p.mapped)for(uint64_t token:nf.derived_tokens)if(!result.vertices.count(token))p.derived.push_back(token);
     p.mapped=true;
-    for(const auto& batch:new_frame.batches)if(batch.kind==Subdivision)sample_derived(batch.source,nf.sources,result);
+    for(const auto& batch:new_frame.batches)if(batch.kind==Subdivision)fast_sample_derived(batch.source,nf,result);
     split.lap(S_POST);
     result.alpha=alpha;return !result.vertices.empty();
 }
