@@ -60,7 +60,9 @@ void call(uint32_t address, CPUState& cpu) {
     assert(old_scratch==scratch);
 }
 std::string report(const char* args="") {
-    char out[4096];assert(query(args,out,sizeof out));return out;
+    char out[4096];out[0]=0;const int ok=query(args,out,sizeof out);
+    if(!ok)std::cerr<<"query failed: '"<<args<<"' -> "<<out<<std::endl; // name the failing step
+    assert(ok);return out;
 }
 }
 extern "C" int psx_mod_register_activation_plugin(const char*,PSXModActivationCallback fn) {activation=fn;return 1;}
@@ -73,6 +75,9 @@ extern "C" int pgxp_tag_word_source(uint32_t address,uint32_t expected,uint64_t 
     assert(psx_mod_read_word(address)==expected);sources[address]=token;return 1;
 }
 extern "C" void pgxp_invalidate_all() {sources.clear();}
+// Runtime services the plugin calls for log-only timing/diagnostics (not under test).
+extern "C" uint64_t SDL_GetTicks(void) {return 0;}
+extern "C" void psx_diag_frame_add_interp_ns(uint64_t) {}
 extern "C" void gpu_get_drawing_environment(GpuDrawingEnvironment* out) {*out={};out->area.right=383;out->area.top=fake_env_y;out->area.bottom=fake_env_y+239;out->area.offset_x=5;out->area.offset_y=fake_env_y+7;}
 extern "C" void psx_presentation_gpu_set_provider(PsxPresentationProvider fn,void* user) {provider=fn;provider_user=user;}
 extern "C" void psx_presentation_gpu_set_display_rate(PsxPresentationPrepareFn fn) {display_prepare=fn;}
@@ -497,8 +502,10 @@ int main() {
     word(copy_head+12,452u|(8u<<16));
     cpu.gpr[4]=copy_head;call(0x80028CD0,cpu);
     char invalid_feedback[512];
-    assert(!query("gpu render unused.png",invalid_feedback,sizeof invalid_feedback));
-    assert(std::strstr(invalid_feedback,"in-frame texture feedback"));
+    // beca7e5: in-frame texture feedback no longer rejects the whole image; the
+    // primitive samples the texel state left by the previous update (the snapshot
+    // precedes this submission's own copies), so the render succeeds.
+    assert(query("gpu render unused.png",invalid_feedback,sizeof invalid_feedback));
     // An unsupported visible primitive rejects the complete private image;
     // it must never disappear while the supported polygons interpolate.
     const uint32_t line=ot+96;
