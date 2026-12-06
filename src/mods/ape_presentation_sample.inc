@@ -45,6 +45,54 @@ bool camera_lens(const Batch& ref,double scale[3]) {
     }
     return scale[2]==1 && !ref.lens[5] && !ref.lens[6] && !ref.lens[7];
 }
+// diag (PSX_RUNTIME_PERF_DIAG=1): why a frame has no original world-camera binding.
+// At most one line per second: [camref-miss] t=..s side=old|new serial phase batches kinds=Sk/Rg/Wd/Tw/Te/Sd
+// dom0/1/2 (root_domain over skeletal+rigid), dom1_life (dom1 with a lifetime), dom1_req (dom1+lifetime and
+// required by a packet), src_packets (packets carrying a source token). Log only.
+void camera_ref_miss_diag(const Frame& f,const char* side) {
+    static int enabled=-1;
+    if(enabled<0) {const char* e=std::getenv("PSX_RUNTIME_PERF_DIAG");enabled=e && e[0]=='1';}
+    if(!enabled)return;
+    static uint64_t last_ms=0,suppressed=0;const uint64_t now=SDL_GetTicks();
+    if(last_ms && now-last_ms<1000) {++suppressed;return;}
+    unsigned kinds[6]={},dom[3]={},dom1_life=0,dom1_req=0,src_packets=0;
+    std::unordered_set<uint64_t> tokens;
+    for(const auto& packet:f.packets) {
+        bool any=false;
+        for(uint64_t token:packet.source)if(token) {tokens.insert(token&~uint64_t(3));any=true;}
+        src_packets+=any;
+    }
+    for(const auto& b:f.batches) {
+        if(b.kind<6)++kinds[b.kind];
+        if(b.kind==Skeletal || b.kind==Rigid) {
+            if(b.root_domain<3)++dom[b.root_domain];
+            if(b.root_domain==1 && b.lifetime) {++dom1_life;if(tokens.count(b.source))++dom1_req;}
+        }
+    }
+    // Which batch kinds the packet tokens (and subdivision parents) resolve to.
+    std::unordered_map<uint64_t,const Batch*> by_source;
+    for(const auto& b:f.batches)by_source.emplace(b.source,&b);
+    unsigned tok_kinds[6]={},tok_none=0,par_kinds[6]={},par_none=0;
+    for(uint64_t id:tokens) {
+        const auto found=by_source.find(id);
+        if(found==by_source.end()) {++tok_none;continue;}
+        if(found->second->kind<6)++tok_kinds[found->second->kind];
+        if(found->second->kind==Subdivision)
+            for(uint64_t parent:found->second->parents)if(parent) {
+                const auto p=by_source.find(parent&~uint64_t(3));
+                if(p==by_source.end())++par_none;else if(p->second->kind<6)++par_kinds[p->second->kind];
+            }
+    }
+    std::fprintf(stderr,"[camref-miss] t=%.3fs side=%s serial=%llu phase=%u batches=%zu kinds=%u/%u/%u/%u/%u/%u "
+        "dom0/1/2=%u/%u/%u dom1_life=%u dom1_req=%u packets=%zu src_packets=%u skeletons=%u "
+        "tokens->kinds=%u/%u/%u/%u/%u/%u none=%u subdiv_parents->kinds=%u/%u/%u/%u/%u/%u none=%u suppressed=%llu\n",
+        now/1000.0,side,(unsigned long long)f.serial,f.phase,f.batches.size(),kinds[0],kinds[1],kinds[2],kinds[3],
+        kinds[4],kinds[5],dom[0],dom[1],dom[2],dom1_life,dom1_req,f.packets.size(),src_packets,f.skeletons,
+        tok_kinds[0],tok_kinds[1],tok_kinds[2],tok_kinds[3],tok_kinds[4],tok_kinds[5],tok_none,
+        par_kinds[0],par_kinds[1],par_kinds[2],par_kinds[3],par_kinds[4],par_kinds[5],par_none,
+        (unsigned long long)suppressed);
+    std::fflush(stderr);last_ms=now;suppressed=0;
+}
 const Batch* camera_reference(const Frame& frame) {
     // A DrawOTag may submit an earlier buffer while newer projections are
     // already observed. Follow actual packet lineage and derived parents;
@@ -250,7 +298,8 @@ bool geometry_samples_original(const Frame& old_frame,const Frame& new_frame,dou
     SplitClock split;
     const Batch* a=camera_reference(old_frame),*b=camera_reference(new_frame);
     split.lap(S_CAMREF);
-    if(!a || !b)return fail("missing original world-camera composition binding");
+    if(!a || !b) {camera_ref_miss_diag(a ? new_frame : old_frame,a ? "new" : "old");
+        return fail("missing original world-camera composition binding");}
     for(unsigned i=0;i<9;++i) {
         result.camera_linear[i]=int16_t(b->camera[i/2]>>((i&1)*16));
         result.old_camera_linear[i]=int16_t(a->camera[i/2]>>((i&1)*16));
@@ -566,7 +615,8 @@ void fast_pair_build(FastPair& p,const Frame& old_frame,const Frame& new_frame) 
     FastFrame& of=fast_frame(old_frame,&nf);
     split.lap(S_CAMREF);
     const Batch* a=of.ref,*b=nf.ref;
-    if(!a || !b)return fail("missing original world-camera composition binding");
+    if(!a || !b) {camera_ref_miss_diag(a ? new_frame : old_frame,a ? "new" : "old");
+        return fail("missing original world-camera composition binding");}
     p.have_linear=true;
     for(unsigned i=0;i<9;++i) {
         p.camera_linear[i]=int16_t(b->camera[i/2]>>((i&1)*16));
