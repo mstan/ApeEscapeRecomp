@@ -1,8 +1,22 @@
 // Explicit source vertices -> independent camera/object poses -> sampled view
 // vertices. This qualification adapter uses a retained pair of submissions;
 // cadence and effective widescreen/FOV projection are separate pending gates.
+// The sampled vertex table. A shared handle, so the PSX_X_INTERP_FAST path can hand out the
+// pair's persistent table without copying it; the original path owns a fresh table per call.
+struct SampleMap {
+    using Map=std::unordered_map<uint64_t,PsxPresentationSample>;
+    std::shared_ptr<Map> map=std::make_shared<Map>();
+    Map::const_iterator find(uint64_t key) const {return map->find(key);}
+    Map::const_iterator end() const {return map->end();}
+    Map::const_iterator begin() const {return map->begin();}
+    size_t count(uint64_t key) const {return map->count(key);}
+    size_t size() const {return map->size();}
+    bool empty() const {return map->empty();}
+    const PsxPresentationSample& at(uint64_t key) const {return map->at(key);}
+    std::pair<Map::iterator,bool> emplace(uint64_t key,const PsxPresentationSample& value) {return map->emplace(key,value);}
+};
 struct GeometrySamples {
-    std::unordered_map<uint64_t,PsxPresentationSample> vertices;
+    SampleMap vertices;
     PsxPresentationCamera camera{};
     uint32_t paired=0;
     uint32_t derived=0;
@@ -224,9 +238,18 @@ bool sample_derived(uint64_t token,const std::unordered_map<uint64_t,const Batch
     out.interpolated=a.interpolated && b.interpolated;
     result.vertices.emplace(token,out);++result.derived;return true;
 }
-bool geometry_samples(const Frame& old_frame,const Frame& new_frame,double alpha,GeometrySamples& result) {
+// Test-build split of geometry_samples, printed as [interp-split] with [interp-time].
+enum {S_CAMREF,S_CAMERA,S_VMAP,S_SCENE,S_SAMPLE,S_POST,S_COUNT};
+StageTime interp_split[S_COUNT];
+struct SplitClock {
+    uint64_t t=interp_now_ns();
+    void lap(unsigned stage) {const uint64_t now=interp_now_ns();interp_split[stage].add(now-t);t=now;}
+};
+bool geometry_samples_original(const Frame& old_frame,const Frame& new_frame,double alpha,GeometrySamples& result) {
     const auto fail=[&](const char* reason) {result.error=reason;return false;};
+    SplitClock split;
     const Batch* a=camera_reference(old_frame),*b=camera_reference(new_frame);
+    split.lap(S_CAMREF);
     if(!a || !b)return fail("missing original world-camera composition binding");
     for(unsigned i=0;i<9;++i) {
         result.camera_linear[i]=int16_t(b->camera[i/2]>>((i&1)*16));
@@ -261,7 +284,9 @@ bool geometry_samples(const Frame& old_frame,const Frame& new_frame,double alpha
     double old_inverse[9]={1,0,0,0,1,0,0,0,1},new_inverse[9]={1,0,0,0,1,0,0,0,1};
     if((old_camera.flags && !inverse_linear(old_camera.view_linear,old_inverse)) ||
         (new_camera.flags && !inverse_linear(new_camera.view_linear,new_inverse)))return fail("singular camera view adjustment");
+    split.lap(S_CAMERA);
     const auto old_vertices=vertex_map(old_frame,*a),new_vertices=vertex_map(new_frame,*b);
+    split.lap(S_VMAP);
     if(new_vertices.empty() || new_vertices.size()>24576)return fail("no bounded vertices in camera domain");
     const uint32_t cap=uint32_t(new_vertices.size());
     using ScenePtr=std::unique_ptr<PsxPresentationScene,decltype(&psx_presentation_scene_destroy)>;
@@ -286,7 +311,9 @@ bool geometry_samples(const Frame& old_frame,const Frame& new_frame,double alpha
     }
     if(identities.empty() || !psx_presentation_scene_seal(old_scene.get()) || !psx_presentation_scene_seal(new_scene.get()))return fail("no qualified sealed objects");
     std::vector<PsxPresentationSample> samples(identities.size()*3);
+    split.lap(S_SCENE);
     if(!psx_presentation_scene_sample(old_scene.get(),new_scene.get(),alpha,&result.camera,samples.data(),uint32_t(samples.size())))return fail("geometry sample failed");
+    split.lap(S_SAMPLE);
     std::unordered_map<uint64_t,PsxPresentationSample> sampled_ids;
     for(size_t i=0;i<samples.size();i+=3) {
         sampled_ids.emplace(samples[i].identity,samples[i]);if(samples[i].interpolated)++result.paired;
@@ -315,5 +342,385 @@ bool geometry_samples(const Frame& old_frame,const Frame& new_frame,double alpha
     std::unordered_map<uint64_t,const Batch*> sources;
     for(const auto& batch:new_frame.batches)sources.emplace(batch.source,&batch);
     for(const auto& batch:new_frame.batches)if(batch.kind==Subdivision)sample_derived(batch.source,sources,result);
+    split.lap(S_POST);
     result.alpha=alpha;return !result.vertices.empty();
 }
+// ---- PSX_X_INTERP_FAST: same samples, less work per sample --------------------------------------
+// OFF (default): geometry_samples above, unchanged. ON: per-frame work (camera reference, vertex
+// table, source objects) is kept with the frame and reused when it becomes the older frame of the
+// next pair, and per-pair work (cameras, both sealed scenes, identities) is kept for every further
+// alpha of the same pair (display-rate presents), so a repeated alpha only re-samples the scenes.
+// VERIFY: ON, and every sample is also computed by the original path and compared field by field
+// ([interp-fast] mismatch lines, counters in [interp-split]); the ON result is the one shown.
+// Output is bit-identical by construction: the same functions run on the same inputs in the same
+// order; only the containers (sorted vectors instead of std::map) and the reuse differ.
+std::atomic<int> interp_fast_mode{0}; // 0 OFF, 1 ON, 2 VERIFY
+std::atomic<uint64_t> interp_fast_builds{0},interp_fast_reuses{0},interp_fast_compares{0},interp_fast_mismatches{0};
+const char* interp_fast_name(int mode) {return mode==1?"ON":mode==2?"VERIFY":"OFF";}
+int interp_fast_parse(const char* value) {
+    if(!value || !*value || !std::strcmp(value,"0") || !std::strcmp(value,"off"))return 0;
+    if(!std::strcmp(value,"1") || !std::strcmp(value,"on"))return 1;
+    if(!std::strcmp(value,"2") || !std::strcmp(value,"verify"))return 2;
+    return -1;
+}
+struct FastObject {bool ok=false;PsxPresentationObject object{};PsxPresentationVertex vertex{};};
+struct FastEmit {uint64_t source;const Batch* batch;unsigned corner;uint32_t slot;};
+// The camera fields source_object reads, compared without struct padding.
+bool same_camera(const PsxPresentationCamera& a,const double ai[9],const PsxPresentationCamera& b,const double bi[9]) {
+    return !std::memcmp(&a.pose,&b.pose,sizeof a.pose) && a.focal_x==b.focal_x && a.focal_y==b.focal_y &&
+        a.center_x==b.center_x && a.center_y==b.center_y && a.near_z==b.near_z &&
+        !std::memcmp(a.view_linear,b.view_linear,sizeof a.view_linear) && a.flags==b.flags &&
+        !std::memcmp(ai,bi,9*sizeof(double));
+}
+struct FastFrame {
+    const Frame* frame=nullptr;uint64_t serial=0,epoch=0;size_t batch_count=0,packet_count=0;
+    uint64_t used=0;
+    const Batch* ref=nullptr;
+    std::unordered_map<uint64_t,const Batch*> sources; // first batch per source, as camera_reference
+    std::vector<VertexKey> keys;  // unique keys in std::map order (= vertex_map iteration order)
+    std::vector<VertexRef> refs;  // per key slot: first batch/corner, ambiguity
+    std::vector<FastEmit> emits;  // every admitted (batch, corner) in vertex_map insertion order
+    std::vector<uint64_t> derived_tokens; // subdivision sources (what sample_derived can insert)
+    bool objects_valid=false;PsxPresentationCamera objects_camera{};double objects_inverse[9]{};
+    std::vector<FastObject> objects; // source_object result per slot for objects_camera
+    bool matches(const Frame& f) const {
+        return frame==&f && serial==f.serial && epoch==f.epoch && batch_count==f.batches.size() && packet_count==f.packets.size();
+    }
+};
+FastFrame fast_frames[3];
+uint64_t fast_clock=0;
+void fast_frame_build(FastFrame& w,const Frame& f) {
+    w.frame=&f;w.serial=f.serial;w.epoch=f.epoch;w.batch_count=f.batches.size();w.packet_count=f.packets.size();
+    w.ref=nullptr;w.sources.clear();w.keys.clear();w.refs.clear();w.emits.clear();w.derived_tokens.clear();
+    w.objects_valid=false;w.objects.clear();
+    // camera_reference(), with the source map kept for sample_derived.
+    w.sources.reserve(f.batches.size()*2);
+    for(const auto& batch:f.batches)w.sources.emplace(batch.source,&batch);
+    {
+        std::unordered_set<uint64_t> required;
+        std::vector<uint64_t> pending;
+        for(const auto& packet:f.packets)for(uint64_t token:packet.source)
+            if(token)pending.push_back(token&~uint64_t(3));
+        while(!pending.empty()) {
+            const uint64_t id=pending.back();pending.pop_back();
+            if(!required.insert(id).second)continue;
+            const auto found=w.sources.find(id);
+            if(found!=w.sources.end() && found->second->kind==Subdivision)
+                for(uint64_t token:found->second->parents)if(token)pending.push_back(token&~uint64_t(3));
+        }
+        for(const auto& batch:f.batches)
+            if(batch.root_domain==1 && batch.lifetime && required.count(batch.source)) {w.ref=&batch;break;}
+    }
+    for(const auto& entry:w.sources)if(entry.second->kind==Subdivision)w.derived_tokens.push_back(entry.first);
+    if(!w.ref)return;
+    const Batch& ref=*w.ref;
+    // vertex_map(): same admission and first-wins/ambiguity rules, sorted vector instead of std::map.
+    struct Entry {VertexKey key;uint32_t order;};
+    std::vector<Entry> entries;
+    for(const auto& b:f.batches) {
+        if(b.kind==Subdivision || ((b.kind==Skeletal || b.kind==Rigid) && b.root_domain!=1) ||
+            std::memcmp(b.lens,ref.lens,sizeof b.lens) ||
+            std::memcmp(b.camera,ref.camera,sizeof b.camera) || std::memcmp(b.projection,ref.projection,sizeof b.projection))continue;
+        for(unsigned i=0;i<b.vertex_count;++i) {
+            if(!(b.presentation_valid&(1u<<i)))continue;
+            entries.push_back({vertex_key(b,i),uint32_t(w.emits.size())});
+            w.emits.push_back({b.source+i,&b,i,0});
+        }
+    }
+    std::stable_sort(entries.begin(),entries.end(),[](const Entry& x,const Entry& y) {return x.key<y.key;});
+    for(size_t i=0;i<entries.size();++i) {
+        const FastEmit& e=w.emits[entries[i].order];
+        if(!i || entries[i-1].key<entries[i].key) {
+            w.keys.push_back(entries[i].key);w.refs.push_back(VertexRef{e.batch,e.corner,false});
+        } else {
+            VertexRef& first=w.refs.back();
+            const Batch& b=*e.batch;const Batch& other=*first.batch;const unsigned c=first.corner,k=e.corner;
+            if(std::memcmp(b.matrix,other.matrix,sizeof b.matrix) ||
+                std::memcmp(b.world_root,other.world_root,sizeof b.world_root) ||
+                b.input[k*2]!=other.input[c*2] || b.input[k*2+1]!=other.input[c*2+1])first.ambiguous=true;
+        }
+        w.emits[entries[i].order].slot=uint32_t(w.keys.size()-1);
+    }
+}
+FastFrame& fast_frame(const Frame& f,const FastFrame* keep) {
+    ++fast_clock;
+    for(auto& w:fast_frames)if(w.matches(f)) {w.used=fast_clock;return w;}
+    FastFrame* victim=nullptr;
+    for(auto& w:fast_frames)if(&w!=keep && (!victim || w.used<victim->used))victim=&w;
+    fast_frame_build(*victim,f);victim->used=fast_clock;return *victim;
+}
+// source_object() for every slot of a frame under one camera (kept until the camera differs).
+void fast_objects(FastFrame& w,const PsxPresentationCamera& camera,const double inverse[9]) {
+    if(w.objects_valid && same_camera(w.objects_camera,w.objects_inverse,camera,inverse))return;
+    w.objects.assign(w.keys.size(),FastObject{});
+    for(size_t slot=0;slot<w.keys.size();++slot) {
+        FastObject& out=w.objects[slot];PsxPresentationVertex vertices[3];
+        out.ok=source_object(w.refs[slot],camera,inverse,0,out.object,vertices);
+        if(out.ok) {out.vertex=vertices[0];out.object.vertices=nullptr;}
+    }
+    w.objects_camera=camera;std::memcpy(w.objects_inverse,inverse,sizeof w.objects_inverse);w.objects_valid=true;
+}
+struct FastScene {
+    PsxPresentationScene* scene=nullptr;uint32_t cap=0;
+    // Capacity only bounds appends (never exceeded: at most one append per new key)
+    // and sizes the lookup table; it does not change any sampled value.
+    PsxPresentationScene* get(uint32_t need) {
+        if(scene && cap>=need)return scene;
+        psx_presentation_scene_destroy(scene);scene=psx_presentation_scene_create(need,need*3,1,4);
+        cap=scene?need:0;return scene;
+    }
+    ~FastScene() {psx_presentation_scene_destroy(scene);}
+};
+struct FastPair {
+    bool valid=false;
+    const Frame* old_frame=nullptr;const Frame* new_frame=nullptr;
+    uint64_t old_serial=0,new_serial=0,old_epoch=0,new_epoch=0;size_t old_batches=0,new_batches=0;
+    const char* error=nullptr; // build failure, reported for every alpha of the pair
+    bool have_linear=false;int16_t camera_linear[9]{},old_camera_linear[9]{},lens_linear[9]{};
+    FastScene old_scene,new_scene;
+    const Batch* b=nullptr;FastFrame* frame=nullptr;
+    uint32_t objects=0;
+    std::vector<uint32_t> identity; // per new-frame slot, 0 = no object
+    std::vector<PsxPresentationSample> samples;
+    GeometrySamples result;bool mapped=false;
+    std::vector<PsxPresentationSample*> targets; // per emit: the map entry it owns (first wins), or null
+    std::vector<uint64_t> derived; // subdivision tokens absent after the emits: what sample_derived may add
+} fast_pair;
+// No reset hook is needed: a session/state reset clears frames (serial 0, no batches) and bumps the
+// source epoch, so no cached frame or pair can match again; cached pointers are only followed after a match.
+bool fast_pair_matches(const FastPair& p,const Frame& o,const Frame& n) {
+    return p.valid && p.old_frame==&o && p.new_frame==&n && p.old_serial==o.serial && p.new_serial==n.serial &&
+        p.old_epoch==o.epoch && p.new_epoch==n.epoch && p.old_batches==o.batches.size() && p.new_batches==n.batches.size();
+}
+void fast_pair_build(FastPair& p,const Frame& old_frame,const Frame& new_frame) {
+    p.valid=true;p.old_frame=&old_frame;p.new_frame=&new_frame;p.old_serial=old_frame.serial;p.new_serial=new_frame.serial;
+    p.old_epoch=old_frame.epoch;p.new_epoch=new_frame.epoch;p.old_batches=old_frame.batches.size();p.new_batches=new_frame.batches.size();
+    p.error=nullptr;p.have_linear=false;p.b=nullptr;p.frame=nullptr;p.objects=0;p.identity.clear();
+    p.result.vertices.map->clear();p.result.camera={};p.mapped=false;p.targets.clear();p.derived.clear();
+    ++interp_fast_builds;
+    SplitClock split;
+    const auto fail=[&](const char* reason) {p.error=reason;};
+    FastFrame& nf=fast_frame(new_frame,nullptr);
+    FastFrame& of=fast_frame(old_frame,&nf);
+    split.lap(S_CAMREF);
+    const Batch* a=of.ref,*b=nf.ref;
+    if(!a || !b)return fail("missing original world-camera composition binding");
+    p.have_linear=true;
+    for(unsigned i=0;i<9;++i) {
+        p.camera_linear[i]=int16_t(b->camera[i/2]>>((i&1)*16));
+        p.old_camera_linear[i]=int16_t(a->camera[i/2]>>((i&1)*16));
+        p.lens_linear[i]=int16_t(b->lens[i/2]>>((i&1)*16));
+    }
+    if(old_frame.serial>=new_frame.serial)return fail("source submissions not ordered");
+    PsxPresentationCamera old_camera{},new_camera{};
+    if(!frame_camera(*a,old_camera))return fail("old camera is not a qualified rigid transform");
+    if(!frame_camera(*b,new_camera))return fail("new camera is not a qualified rigid transform");
+    if(old_camera.flags!=new_camera.flags) {
+        old_camera={};new_camera={};
+        if(!frame_camera(*a,old_camera,true))return fail("old camera is not a qualified rigid transform");
+        if(!frame_camera(*b,new_camera,true))return fail("new camera is not a qualified rigid transform");
+    }
+    {
+        double distance=0,dot=0;
+        for(unsigned i=0;i<3;++i) {const double d=new_camera.pose.position[i]-old_camera.pose.position[i];distance+=d*d;}
+        double na=0,nb=0;
+        for(unsigned i=0;i<4;++i) {
+            dot+=old_camera.pose.rotation[i]*new_camera.pose.rotation[i];
+            na+=old_camera.pose.rotation[i]*old_camera.pose.rotation[i];nb+=new_camera.pose.rotation[i]*new_camera.pose.rotation[i];
+        }
+        if(na>0 && nb>0)dot/=std::sqrt(na*nb);
+        const double turn=2*std::acos(std::min(1.0,std::abs(dot)));
+        if(std::sqrt(distance)>1536 || turn>0.7854)return fail("camera cut");
+    }
+    double old_inverse[9]={1,0,0,0,1,0,0,0,1},new_inverse[9]={1,0,0,0,1,0,0,0,1};
+    if((old_camera.flags && !inverse_linear(old_camera.view_linear,old_inverse)) ||
+        (new_camera.flags && !inverse_linear(new_camera.view_linear,new_inverse)))return fail("singular camera view adjustment");
+    split.lap(S_CAMERA);
+    if(nf.keys.empty() || nf.keys.size()>24576)return fail("no bounded vertices in camera domain");
+    const uint32_t cap=uint32_t(nf.keys.size());
+    PsxPresentationScene* old_scene=p.old_scene.get(cap);PsxPresentationScene* new_scene=p.new_scene.get(cap);
+    if(!old_scene || !new_scene ||
+        !psx_presentation_scene_begin(old_scene,old_frame.epoch,old_frame.serial,&old_camera) ||
+        !psx_presentation_scene_begin(new_scene,new_frame.epoch,new_frame.serial,&new_camera))return fail("scene camera ingestion failed");
+    const uint32_t dummy=0xFFFFFFFFu;uint32_t resource;
+    if(!psx_presentation_scene_resource(old_scene,&dummy,4,&resource) ||
+        !psx_presentation_scene_resource(new_scene,&dummy,4,&resource))return fail("scene resource ingestion failed");
+    fast_objects(nf,new_camera,new_inverse);
+    // The older frame's objects were made when it was the newer frame; reuse them when its
+    // camera is the same (it normally is), else compute only the slots this pair needs.
+    const bool old_cached=of.objects_valid && same_camera(of.objects_camera,of.objects_inverse,old_camera,old_inverse);
+    p.identity.assign(nf.keys.size(),0);
+    uint32_t next=1;size_t j=0;
+    for(size_t slot=0;slot<nf.keys.size();++slot) {
+        const FastObject& made=nf.objects[slot];
+        if(!made.ok)continue;
+        PsxPresentationObject object=made.object;object.identity=next;
+        PsxPresentationVertex vertices[3]={made.vertex,made.vertex,made.vertex};object.vertices=vertices;
+        if(!psx_presentation_scene_append(new_scene,&object))return fail("new source object ingestion failed");
+        p.identity[slot]=next++;
+        const VertexKey& key=nf.keys[slot];
+        while(j<of.keys.size() && of.keys[j]<key)++j;
+        if(j<of.keys.size() && !(key<of.keys[j]) && !(object.flags&PSX_PRESENTATION_NATIVE)) {
+            bool ok;
+            if(old_cached) {
+                ok=of.objects[j].ok;
+                if(ok) {object=of.objects[j].object;vertices[0]=vertices[1]=vertices[2]=of.objects[j].vertex;}
+            } else ok=source_object(of.refs[j],old_camera,old_inverse,object.identity,object,vertices);
+            if(ok) {
+                object.identity=p.identity[slot];object.vertices=vertices;
+                if(!psx_presentation_scene_append(old_scene,&object))return fail("old source object ingestion failed");
+            }
+        }
+    }
+    if(next==1 || !psx_presentation_scene_seal(old_scene) || !psx_presentation_scene_seal(new_scene))return fail("no qualified sealed objects");
+    p.objects=next-1;p.b=b;p.frame=&nf;
+    split.lap(S_SCENE);
+}
+// Returns the pair's persistent samples (valid until the next call); result->error on failure.
+bool fast_geometry_samples(const Frame& old_frame,const Frame& new_frame,double alpha,const GeometrySamples*& out) {
+    FastPair& p=fast_pair;
+    if(!fast_pair_matches(p,old_frame,new_frame))fast_pair_build(p,old_frame,new_frame);
+    else ++interp_fast_reuses;
+    GeometrySamples& result=p.result;out=&result;
+    result.paired=0;result.derived=0;result.alpha=1;result.error="unknown geometry failure";
+    if(p.have_linear) {
+        std::memcpy(result.camera_linear,p.camera_linear,sizeof p.camera_linear);
+        std::memcpy(result.old_camera_linear,p.old_camera_linear,sizeof p.old_camera_linear);
+        std::memcpy(result.lens_linear,p.lens_linear,sizeof p.lens_linear);
+    }
+    else std::memset(result.camera_linear,0,sizeof result.camera_linear),std::memset(result.old_camera_linear,0,sizeof result.old_camera_linear),
+        std::memset(result.lens_linear,0,sizeof result.lens_linear);
+    if(p.error) {result.error=p.error;result.vertices.map->clear();p.mapped=false;return false;}
+    SplitClock split;
+    p.samples.resize(size_t(p.objects)*3);
+    if(!psx_presentation_scene_sample(p.old_scene.scene,p.new_scene.scene,alpha,&result.camera,p.samples.data(),uint32_t(p.samples.size()))) {
+        result.error="geometry sample failed";result.vertices.map->clear();p.mapped=false;return false;
+    }
+    split.lap(S_SAMPLE);
+    for(uint32_t i=0;i<p.objects;++i)if(p.samples[size_t(i)*3].interpolated)++result.paired;
+    const Batch* b=p.b;const FastFrame& nf=*p.frame;
+    if(!p.mapped) {
+        result.vertices.map->clear();result.vertices.map->reserve(nf.emits.size()+nf.derived_tokens.size());
+        p.targets.assign(nf.emits.size(),nullptr);
+    } else for(uint64_t token:p.derived)result.vertices.map->erase(token);
+    for(size_t e=0;e<nf.emits.size();++e) {
+        const FastEmit& emit=nf.emits[e];const uint32_t id=p.identity[emit.slot];
+        if(!id)continue;
+        if(p.mapped && !p.targets[e])continue;
+        auto sample=p.samples[size_t(id-1)*3];
+        const auto& projection=emit.batch->presentation[emit.corner];
+        sample.view[0]*=projection.focal_x/b->presentation[0].focal_x;
+        sample.view[1]*=projection.focal_y/b->presentation[0].focal_y;
+        sample.view[0]+=(projection.center_x-b->presentation[0].center_x)*sample.view[2]/result.camera.focal_x;
+        sample.view[1]+=(projection.center_y-b->presentation[0].center_y)*sample.view[2]/result.camera.focal_y;
+        if(p.mapped) *p.targets[e]=sample;
+        else {
+            const auto inserted=result.vertices.emplace(emit.source,sample);
+            if(inserted.second)p.targets[e]=&inserted.first->second;
+        }
+    }
+    if(!p.mapped)for(uint64_t token:nf.derived_tokens)if(!result.vertices.count(token))p.derived.push_back(token);
+    p.mapped=true;
+    for(const auto& batch:new_frame.batches)if(batch.kind==Subdivision)sample_derived(batch.source,nf.sources,result);
+    split.lap(S_POST);
+    result.alpha=alpha;return !result.vertices.empty();
+}
+// VERIFY: field-by-field equality with the original path.
+bool same_sample(const PsxPresentationSample& x,const PsxPresentationSample& y) {
+    return x.identity==y.identity && x.vertex_index==y.vertex_index && x.resource==y.resource &&
+        !std::memcmp(x.view,y.view,sizeof x.view) && !std::memcmp(x.uv,y.uv,sizeof x.uv) &&
+        x.rgba==y.rgba && x.flags==y.flags && x.interpolated==y.interpolated;
+}
+const char* fast_compare(bool fast_ok,const GeometrySamples& fast,bool slow_ok,const GeometrySamples& slow) {
+    if(fast_ok!=slow_ok)return "result";
+    if(!fast_ok)return std::strcmp(fast.error,slow.error)?"error":nullptr;
+    if(fast.paired!=slow.paired)return "paired";
+    if(fast.derived!=slow.derived)return "derived";
+    if(fast.alpha!=slow.alpha)return "alpha";
+    if(std::memcmp(fast.camera_linear,slow.camera_linear,sizeof fast.camera_linear) ||
+        std::memcmp(fast.old_camera_linear,slow.old_camera_linear,sizeof fast.old_camera_linear) ||
+        std::memcmp(fast.lens_linear,slow.lens_linear,sizeof fast.lens_linear))return "linear";
+    const double ni[9]={};
+    if(!same_camera(fast.camera,ni,slow.camera,ni))return "camera";
+    if(fast.vertices.size()!=slow.vertices.size())return "vertex count";
+    for(const auto& entry:slow.vertices) {
+        const auto found=fast.vertices.find(entry.first);
+        if(found==fast.vertices.end())return "vertex key";
+        if(!same_sample(found->second,entry.second))return "vertex value";
+    }
+    return nullptr;
+}
+// Split report every ~5 s, from the sampling thread itself (same clock as [interp-time]).
+void report_split() {
+    static uint64_t win_ms=0;const uint64_t now_ms=SDL_GetTicks();
+    if(!win_ms)win_ms=now_ms;
+    if(now_ms-win_ms<5000)return;
+    win_ms=now_ms;
+    // n/mean ms/max ms per step of geometry_samples (both paths; a failed step stops the laps).
+    static const char* names[S_COUNT]={"camref","camera","vmap","scene","sample","post"};
+    std::fprintf(stderr,"[interp-split] t=%.1fs",now_ms/1000.0);
+    for(unsigned i=0;i<S_COUNT;++i) {
+        auto& s=interp_split[i];const uint64_t n=s.n.load(),ns=s.ns.load();
+        std::fprintf(stderr," %s=%llu/%.2f/%.2f",names[i],(unsigned long long)n,n?double(ns)/n/1e6:0.0,double(s.max_ns.load())/1e6);
+        s.reset();
+    }
+    std::fprintf(stderr," | fast=%s builds=%llu reuses=%llu compares=%llu mismatches=%llu\n",
+        interp_fast_name(interp_fast_mode.load()),(unsigned long long)interp_fast_builds.exchange(0),
+        (unsigned long long)interp_fast_reuses.exchange(0),(unsigned long long)interp_fast_compares.exchange(0),
+        (unsigned long long)interp_fast_mismatches.load());
+    std::fflush(stderr);
+}
+uint64_t interp_fast_total[3]{}; // compares, builds, reuses since boot (the windows above reset)
+// Entry point used by every caller. The fast path serves only the live pair (the published frames),
+// read like prepare_display_sample reads them: on the GL owner, or by a debug command that holds
+// GL ownership and published_mutex. Debug commands on copied frames take the original path.
+bool geometry_samples(const Frame& old_frame,const Frame& new_frame,double alpha,GeometrySamples& result) {
+    report_split();
+    const int mode=interp_fast_mode.load();
+    const bool live_pair=mode && &new_frame==published.get() && &old_frame==previous_gpu_frame.get();
+    if(!live_pair)return geometry_samples_original(old_frame,new_frame,alpha,result);
+    const uint64_t builds=interp_fast_builds.load(),reuses=interp_fast_reuses.load();
+    const GeometrySamples* fast=nullptr;
+    const bool ok=fast_geometry_samples(old_frame,new_frame,alpha,fast);
+    interp_fast_total[1]+=interp_fast_builds.load()-builds;interp_fast_total[2]+=interp_fast_reuses.load()-reuses;
+    if(mode==2) {
+        GeometrySamples original;
+        const bool original_ok=geometry_samples_original(old_frame,new_frame,alpha,original);
+        ++interp_fast_compares;++interp_fast_total[0];
+        if(const char* what=fast_compare(ok,*fast,original_ok,original))
+            if(++interp_fast_mismatches<=8) {
+                std::fprintf(stderr,"[interp-fast] mismatch (%s) source %llu/%llu alpha=%.4f fast=%d/%s original=%d/%s\n",what,
+                    (unsigned long long)old_frame.serial,(unsigned long long)new_frame.serial,alpha,int(ok),fast->error,
+                    int(original_ok),original.error);
+                std::fflush(stderr);
+            }
+    }
+    result=*fast; // shares the pair's vertex table (valid until the next sample of any pair)
+    return ok;
+}
+extern "C" int psx_live_register(const char* key,int (*handler)(const char* value,char* msg,size_t msg_cap));
+int interp_fast_live(const char* value,char* msg,size_t cap) {
+    const int mode=interp_fast_parse(value);if(mode<0)return -1;
+    const int was=interp_fast_mode.exchange(mode);
+    std::snprintf(msg,cap,"interpolation fast path %s (was %s)",interp_fast_name(mode),interp_fast_name(was));return 0;
+}
+// Boot line + live key (static initialisation of this translation unit).
+struct InterpFastInit {
+    InterpFastInit() {
+        const char* value=std::getenv("PSX_X_INTERP_FAST");int mode=interp_fast_parse(value);
+        if(mode<0) {std::fprintf(stderr,"[interp-fast] PSX_X_INTERP_FAST='%s' not understood (0|1|verify)\n",value);mode=0;}
+        interp_fast_mode=mode;
+        std::fprintf(stderr,"[interp-fast] PSX_X_INTERP_FAST %s (live key PSX_X_INTERP_FAST=0|1|verify)\n",interp_fast_name(mode));
+        std::fflush(stderr);
+        psx_live_register("PSX_X_INTERP_FAST",interp_fast_live);
+    }
+} interp_fast_init;
+} // namespace (reopened below)
+// Test/diagnostic accessor (cumulative since boot): VERIFY compares, mismatches, pair builds, alpha reuses.
+extern "C" void ape_presentation_fast_stats(uint64_t* compares,uint64_t* mismatches,uint64_t* builds,uint64_t* reuses) {
+    if(compares)*compares=interp_fast_total[0];
+    if(mismatches)*mismatches=interp_fast_mismatches.load();
+    if(builds)*builds=interp_fast_total[1];
+    if(reuses)*reuses=interp_fast_total[2];
+}
+namespace {

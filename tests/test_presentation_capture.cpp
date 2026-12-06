@@ -6,6 +6,7 @@
 #include "gpu.h"
 #include "presentation_gpu.h"
 #include "gte_presentation.h"
+#include "live_commands.h"
 #include <array>
 #include <algorithm>
 #include <cassert>
@@ -78,6 +79,13 @@ extern "C" void pgxp_invalidate_all() {sources.clear();}
 // Runtime services the plugin calls for log-only timing/diagnostics (not under test).
 extern "C" uint64_t SDL_GetTicks(void) {return 0;}
 extern "C" void psx_diag_frame_add_interp_ns(uint64_t) {}
+// PSX_X_INTERP_FAST live switch: the test drives it directly (VERIFY = fast result + original compare).
+static psx_live_handler interp_fast_handler=nullptr;
+extern "C" int psx_live_register(const char* key,psx_live_handler handler) {
+    if(!std::strcmp(key,"PSX_X_INTERP_FAST"))interp_fast_handler=handler;
+    return 0;
+}
+extern "C" void ape_presentation_fast_stats(uint64_t*,uint64_t*,uint64_t*,uint64_t*);
 extern "C" void gpu_get_drawing_environment(GpuDrawingEnvironment* out) {*out={};out->area.right=383;out->area.top=fake_env_y;out->area.bottom=fake_env_y+239;out->area.offset_x=5;out->area.offset_y=fake_env_y+7;}
 extern "C" void psx_presentation_gpu_set_provider(PsxPresentationProvider fn,void* user) {provider=fn;provider_user=user;}
 extern "C" void psx_presentation_gpu_set_display_rate(PsxPresentationPrepareFn fn) {display_prepare=fn;}
@@ -207,6 +215,10 @@ static void geometry_control_contract() {
 }
 int main() {
     assert(activation && restore && session_reset && query);
+    // Every live sample below comes from the PSX_X_INTERP_FAST path, and each one
+    // is also computed by the original path and compared field by field.
+    {char msg[96];assert(interp_fast_handler && interp_fast_handler("verify",msg,sizeof msg)==0);
+     assert(interp_fast_handler("bogus",msg,sizeof msg)==-1);}
     geometry_control_contract();
     assert(hooks().size()==37 && hooks().at(0x80016B44).word==0xE88C0000);
     assert(report().find("\"active\":0")!=std::string::npos);
@@ -761,5 +773,10 @@ int main() {
     assert(report().find("\"last_rejected\":1")!=std::string::npos);
     session_reset();assert(report().find("\"active\":0")!=std::string::npos);
     assert(!gpu_refs);
+    {
+        uint64_t compares=0,mismatches=0,builds=0,reuses=0;ape_presentation_fast_stats(&compares,&mismatches,&builds,&reuses);
+        std::cout<<"PSX_X_INTERP_FAST verify: compares="<<compares<<" mismatches="<<mismatches<<" pair builds="<<builds<<" alpha reuses="<<reuses<<std::endl;
+        assert(compares>0 && reuses>0 && mismatches==0);
+    }
     std::cout<<"Ape explicit projection capture: read-only, distinct instances, packet lineage, bounded lists, reset PASS\n";
 }
