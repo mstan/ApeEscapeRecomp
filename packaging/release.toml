@@ -4,7 +4,7 @@ schema = 1
 name = "ApeEscapeRecomp"
 display_name = "Ape Escape"
 exe_name = "ApeEscapeRecomp"
-version_file = "packaging/release/VERSION"
+version_file = "VERSION"
 player_game_toml = "game.toml"
 
 [build]
@@ -17,7 +17,7 @@ profile = "aot/overlays.json"
 cps = false
 
 [overlay_toolchain]
-ship = true
+ship = false
 
 [diagnostics]
 game_id = "SCUS-94423"
@@ -29,7 +29,6 @@ start_here = "packaging/release/OPTIMIZATION_START_HERE.txt"
 files = ["README.md", "RELEASE_NOTES.md", {from="packaging/release/input.ini", to="input.ini"}]
 
 [linux]
-app_run = "packaging/linux/AppRun"
 desktop_file = "packaging/linux/io.github.mstan.ApeEscapeRecomp.desktop"
 icon = "recomp/launcher/boxart.tga"
 payload_dir = "apeescaperecomp"

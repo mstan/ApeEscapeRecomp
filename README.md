@@ -19,7 +19,7 @@ Known issues live in [`ISSUES.md`](ISSUES.md).
 Releases precompile 47 archive overlays and two minigame executables directly
 from the original disc using the shared psxrecomp AOT pipeline. See
 [AOT overlay evidence and limits](docs/AOT_OVERLAYS.md) and the
-[shared method guide](psxrecomp-v4/docs/AOT_SHARDING.md). Two unresolved archive
+[shared method guide](psxrecomp/docs/AOT_SHARDING.md). Two unresolved archive
 members remain excluded; fallback stays enabled and complete static coverage
 is not claimed.
 
@@ -44,9 +44,9 @@ Important files:
 - `game.toml`: runtime / recompiler / video / controller / widescreen config.
 - `mods/preloaded/`: built-in, default-off mod packages shown by the launcher.
 - `seeds/`: Ghidra-derived function starts and game-specific seed data.
-- `tools/regen.ps1`: regenerates the recompiled C output.
+Shared developer entry: `python psxrecomp/tools/title.py build --project-root . --mode release --disc ORIGINAL.cue --bios ORIGINAL_SCPH1001.BIN`.
 - `packaging/release.toml`: title identity and options for the shared release command.
-- `psxrecomp-v4/`: framework submodule commit this project is known-good against.
+- `psxrecomp/`: framework submodule commit this project is known-good against.
 - `ISSUES.md`: game-specific issue log.
 - `DISC.md`: source-disc identity and verification hashes.
 
@@ -126,17 +126,17 @@ Use the shared packager from the title repository root. The channel is required;
 each command builds Windows and Linux artifacts (Linux uses WSL on Windows):
 
 ```powershell
-psxrecomp-v4/tools/package_title_release.ps1 --channel public --platform all
-psxrecomp-v4/tools/package_title_release.ps1 --channel playtest --platform all
+psxrecomp/tools/package_title_release.ps1 --channel public --platform all
+psxrecomp/tools/package_title_release.ps1 --channel playtest --platform all
 ```
 
-On Linux, use `psxrecomp-v4/tools/package_title_release.sh` with the same channel
+On Linux, use `psxrecomp/tools/package_title_release.sh` with the same channel
 and `--platform linux`. Both channels keep experimental netplay disabled.
 Input Recording is visible in Mods, starts on and remembers a saved Off choice;
 the optional diagnostic display starts off independently. The packages contain
 OpenBIOS and require your own supported disc. CD Speed and Fast Loading are
 excluded. The shared command audits each finished archive and writes a checksum
-sidecar. See the [shared release guide](psxrecomp-v4/docs/RELEASING_A_TITLE.md).
+sidecar. See the [shared release guide](psxrecomp/docs/RELEASING_A_TITLE.md).
 
 The AppImage keeps writable settings, memory cards and runtime caches in
 `$XDG_DATA_HOME/ApeEscapeRecomp` (normally `~/.local/share/ApeEscapeRecomp`).

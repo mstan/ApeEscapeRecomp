@@ -1,0 +1,43 @@
+["title"]
+"executable" = "ApeEscapeRecomp"
+"window_title" = "Ape Escape"
+"diagnostics_id" = "ape.diagnostics"
+"cover" = "recomp/launcher/boxart.tga"
+"widescreen_mod" = "ape.enhancement.widescreen"
+
+["build"]
+"netplay" = false
+"hook_globs" = ["src/mods/*.c", "src/mods/*.cpp"]
+"pgxp" = true
+"native_idle_wait_sites" = ["0x8002E6C0", "0x8002E708"]
+"exclude_hook_sources" = ["src/mods/ape_netplay_profile.c"]
+"include_directories" = ["@BUILD@/ape-netplay"]
+"definitions" = ["APE_GEOMETRY_CONTROL_FRAMES=0"]
+
+[["build"."hash_headers"]]
+"output" = "@BUILD@/ape-netplay/ape_netplay_profile_contract.h"
+
+["build"."hash_headers"."values"]
+"APE_NETPLAY_QUALIFICATION_SHA256" = "netplay/portable-openbios-x64-v1.json"
+
+[["build"."generated_files"]]
+"output" = "@BUILD@/ape-control-selected.c"
+"content" = "const unsigned ape_geometry_control_selected=0u;\n"
+
+[["build"."generated_files"]]
+"output" = "@BUILD@/ape-control-reference.c"
+"content" = "const unsigned ape_geometry_control_selected=0u;\n"
+
+[["build"."implementations"]]
+"name" = "ape-host-profile"
+"contract" = "portable-openbios-x64-v1"
+"hle_sources" = ["src/mods/ape_netplay_profile.c"]
+"lle_sources" = ["src/mods/ape_netplay_profile.c"]
+"contract_files" = ["netplay/portable-openbios-x64-v1.json"]
+
+[["build"."implementations"]]
+"name" = "ape-geometry-control"
+"contract" = "geometry-control-frame-0-v1"
+"hle_sources" = ["@BUILD@/ape-control-selected.c"]
+"lle_sources" = ["@BUILD@/ape-control-reference.c"]
+"contract_files" = ["game.toml", "src/mods/ape_presentation_capture.cpp", "psxrecomp/runtime/include/mod_plugins.h", "psxrecomp/runtime/src/mod_runtime.cpp", "psxrecomp/runtime/src/bios_hle.c", "psxrecomp/runtime/include/bios_hle.h", "psxrecomp/runtime/src/func_override.c", "title.toml"]

@@ -23,11 +23,11 @@ geometry_scratch_frames = ["0x80044EF4"]
 seeds = "seeds/ghidra_funcs.txt"
 # Pin the BIOS profile. Without this the recompiler probes one directory level
 # for any */bios/SCPH1001.toml and takes the FIRST sorted hit — which picks the
-# untracked leftover "_oldclone-psxrecomp-v4/" ('_' sorts before 'p') and fails
+# untracked leftover "_oldclone-psxrecomp/" ('_' sorts before 'p') and fails
 # regen on its stale, now-rejected profile schema.
-bios_config = "psxrecomp-v4/bios/SCPH1001.toml"
+bios_config = "psxrecomp/bios/SCPH1001.toml"
 # bios_thunks = "seeds/apeescape_bios_thunks.txt"  # optional; add once BIOS thunks are inventoried
-out_dir = "generated"
+out_dir = "build/generated/game"
 strict = true
 mod_instruction_sites = [
     "0x80071B80",
@@ -288,8 +288,8 @@ lock_device  = false
 deadzone      = 3277
 anti_deadzone = 5376
 
-# ── Audit-specific config (consumed by psxrecomp-v4/tools/*.py and tests) ──
-# Schema mirrors psxrecomp-v4/bios/SCPH1001.toml. Paths are relative to the
+# ── Audit-specific config (consumed by psxrecomp/tools/*.py and tests) ──
+# Schema mirrors psxrecomp/bios/SCPH1001.toml. Paths are relative to the
 # project root.
 multitap_analog = false
 

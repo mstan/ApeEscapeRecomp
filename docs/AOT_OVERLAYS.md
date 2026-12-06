@@ -13,7 +13,7 @@ needed to build the release cache.
 
 The consumer profile is [aot/overlays.json](../aot/overlays.json). Extraction,
 compilation, auditing, and staging belong to the shared
-[psxrecomp AOT pipeline](../psxrecomp-v4/docs/AOT_SHARDING.md), including the
+[psxrecomp AOT pipeline](../psxrecomp/docs/AOT_SHARDING.md), including the
 reusable `packed_sector_members` method. There is no Ape-specific extractor.
 
 ## Original evidence
