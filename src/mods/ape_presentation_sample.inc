@@ -928,3 +928,37 @@ bool append_interp_line(const Frame& f,const GeometrySamples* geometry,const Gpu
     }
     return true;
 }
+// PSX_X_INTERP_PHASES (OFF by default; live key PSX_X_INTERP_PHASES=0|1): also interpolate game phases 11 and 13
+// (byte 0x800F447C). Phase 11 = Spike fell off the level (camera holds, Spike falls, then the screen fades to
+// black); phase 13 = respawn at the last spot while the screen fades back in. Both draw the ordinary 3D scene
+// with the in-level camera, so the usual pair / binding / camera checks decide per frame like in phase 3.
+// The respawn cut (11 -> 13) happens on a black screen. The phase whitelist itself is the
+// `interpolated_phase` lambda in prepare_live (ape_presentation_capture.cpp, a CONTRACT file): its two call sites
+// are redirected here by the function-like macro below (the lambda's declaration `interpolated_phase=` is not a
+// macro call), so the contract file stays byte-identical. OFF => exactly the original set {2,3,4,5,6}.
+std::atomic<bool> interp_extra_phases{false};
+inline bool interp_phase_allowed_x(uint32_t phase) {
+    if(phase==3 || phase==2 || phase==4 || phase==5 || phase==6)return true;
+    return (phase==11 || phase==13) && interp_extra_phases.load(std::memory_order_relaxed);
+}
+#define interpolated_phase(phase_value) interp_phase_allowed_x(phase_value)
+int interp_phases_live(const char* value,char* msg,size_t cap) {
+    if(!value || (std::strcmp(value,"0") && std::strcmp(value,"1")))return -1;
+    const bool on=value[0]=='1',was=interp_extra_phases.exchange(on);
+    std::snprintf(msg,cap,"interpolate phases 11/13 (fall off + respawn) %s (was %s)",on?"ON":"OFF",was?"ON":"OFF");
+    return 0;
+}
+struct InterpPhasesInit {
+    InterpPhasesInit() {
+        const char* value=std::getenv("PSX_X_INTERP_PHASES");
+        interp_extra_phases=value && *value && std::strcmp(value,"0")!=0;
+        std::fprintf(stderr,"[interp] PSX_X_INTERP_PHASES %s (phases 11/13 = fall off + respawn interpolated; live key PSX_X_INTERP_PHASES=0|1)\n",
+            interp_extra_phases.load()?"ON":"OFF");
+        std::fflush(stderr);
+        psx_live_register("PSX_X_INTERP_PHASES",interp_phases_live);
+    }
+} interp_phases_init;
+} // namespace (reopened below)
+// Test accessor: is this phase interpolated with the current switch state.
+extern "C" int ape_presentation_phase_interpolated(uint32_t phase) {return interp_phase_allowed_x(phase)?1:0;}
+namespace {

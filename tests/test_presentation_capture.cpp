@@ -80,11 +80,13 @@ extern "C" void pgxp_invalidate_all() {sources.clear();}
 extern "C" uint64_t SDL_GetTicks(void) {return 0;}
 extern "C" void psx_diag_frame_add_interp_ns(uint64_t) {}
 // PSX_X_INTERP_FAST live switch: the test drives it directly (VERIFY = fast result + original compare).
-static psx_live_handler interp_fast_handler=nullptr;
+static psx_live_handler interp_fast_handler=nullptr,interp_phases_handler=nullptr;
 extern "C" int psx_live_register(const char* key,psx_live_handler handler) {
     if(!std::strcmp(key,"PSX_X_INTERP_FAST"))interp_fast_handler=handler;
+    if(!std::strcmp(key,"PSX_X_INTERP_PHASES"))interp_phases_handler=handler;
     return 0;
 }
+extern "C" int ape_presentation_phase_interpolated(uint32_t phase);
 extern "C" void ape_presentation_fast_stats(uint64_t*,uint64_t*,uint64_t*,uint64_t*);
 extern "C" void gpu_get_drawing_environment(GpuDrawingEnvironment* out) {*out={};out->area.right=383;out->area.top=fake_env_y;out->area.bottom=fake_env_y+239;out->area.offset_x=5;out->area.offset_y=fake_env_y+7;}
 extern "C" void psx_presentation_gpu_set_provider(PsxPresentationProvider fn,void* user) {provider=fn;provider_user=user;}
@@ -219,6 +221,14 @@ int main() {
     // is also computed by the original path and compared field by field.
     {char msg[96];assert(interp_fast_handler && interp_fast_handler("verify",msg,sizeof msg)==0);
      assert(interp_fast_handler("bogus",msg,sizeof msg)==-1);}
+    // PSX_X_INTERP_PHASES: OFF = original phase set {2..6}; ON adds 11/13 (fall off + respawn) only.
+    {char msg[128];assert(interp_phases_handler);
+     for(uint32_t p=0;p<256;++p)assert(ape_presentation_phase_interpolated(p)==(p>=2 && p<=6));
+     assert(interp_phases_handler("1",msg,sizeof msg)==0 && std::strstr(msg,"ON (was OFF)"));
+     for(uint32_t p=0;p<256;++p)assert(ape_presentation_phase_interpolated(p)==((p>=2 && p<=6) || p==11 || p==13));
+     assert(interp_phases_handler("x",msg,sizeof msg)==-1);
+     assert(interp_phases_handler("0",msg,sizeof msg)==0 && std::strstr(msg,"OFF (was ON)"));
+     assert(!ape_presentation_phase_interpolated(11) && !ape_presentation_phase_interpolated(13));}
     geometry_control_contract();
     assert(hooks().size()==37 && hooks().at(0x80016B44).word==0xE88C0000);
     assert(report().find("\"active\":0")!=std::string::npos);
