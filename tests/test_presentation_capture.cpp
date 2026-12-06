@@ -622,20 +622,30 @@ int main() {
     // was mistaken for column-scale shear during a camera turn.
     const int16_t turned[10]={2933,0,2866,651,2887,-668,-2722,1256,2785,0};
     uint32_t view[8]={},world[8]={4096,0,4096,0,4096,40,0,500};
-    for(unsigned i=0;i<5;++i)view[i]=uint16_t(turned[i*2]) | uint32_t(uint16_t(turned[i*2+1]))<<16;
-    for(unsigned i=0;i<8;++i){word(0x800E78C0u+i*4,view[i]);word(m+i*4,world[i]);}
-    cpu.gpr[4]=0x800E78C0u;cpu.gpr[5]=m;cpu.gpr[6]=m;call(0x8002FF50,cpu);
-    for(unsigned row=0;row<3;++row) {
-        double sum=0;for(unsigned col=0;col<3;++col)sum+=double(turned[row*3+col])*int32_t(world[5+col]);
-        view[5+row]=uint32_t(int32_t(std::floor(sum/4096)));
+    // Two submissions with that basis. The first pairs with the previous
+    // (unturned) camera: 47.7 degrees in one 30 Hz update is a camera cut
+    // (beca7e5 guard: > 45 degrees), shown natively, never blended. The second
+    // pairs turned with turned: the basis itself must qualify as rigid.
+    for(unsigned pass=0;pass<2;++pass) {
+        for(unsigned i=0;i<5;++i)view[i]=uint16_t(turned[i*2]) | uint32_t(uint16_t(turned[i*2+1]))<<16;
+        for(unsigned i=0;i<8;++i){word(0x800E78C0u+i*4,view[i]);word(m+i*4,world[i]);}
+        cpu.gpr[4]=0x800E78C0u;cpu.gpr[5]=m;cpu.gpr[6]=m;call(0x8002FF50,cpu);
+        for(unsigned row=0;row<3;++row) {
+            double sum=0;for(unsigned col=0;col<3;++col)sum+=double(turned[row*3+col])*int32_t(world[5+col]);
+            view[5+row]=uint32_t(int32_t(std::floor(sum/4096)));
+        }
+        for(unsigned i=0;i<8;++i){word(m+i*4,view[i]);cpu.gte_ctrl[i]=view[i];}
+        call(0x800300A4,cpu);
+        cpu.gpr[4]=d;cpu.gpr[5]=m;cpu.gpr[6]=0x7000;call(0x800161C4,cpu);
+        cpu.gpr[3]=v;cpu.gpr[7]=0;cpu.gpr[9]=3;call(0x80016260,cpu);call(0x8001628C,cpu);
+        for(unsigned i=0;i<3;++i)sources[ot+8+i*4]=gte_source[i];
+        fake_env_y=0;cpu.gpr[4]=ot;call(0x80028CD0,cpu);
+        report("gpu pair-adjacent");
+        if(!pass) {
+            char cut[1024];assert(!query("gpu interpolate 0.5 unused.png",cut,sizeof cut));
+            assert(std::strstr(cut,"camera cut"));
+        }
     }
-    for(unsigned i=0;i<8;++i){word(m+i*4,view[i]);cpu.gte_ctrl[i]=view[i];}
-    call(0x800300A4,cpu);
-    cpu.gpr[4]=d;cpu.gpr[5]=m;cpu.gpr[6]=0x7000;call(0x800161C4,cpu);
-    cpu.gpr[3]=v;cpu.gpr[7]=0;cpu.gpr[9]=3;call(0x80016260,cpu);call(0x8001628C,cpu);
-    for(unsigned i=0;i<3;++i)sources[ot+8+i*4]=gte_source[i];
-    fake_env_y=0;cpu.gpr[4]=ot;call(0x80028CD0,cpu);
-    report("gpu pair-adjacent");
     assert(report("gpu interpolate 0.5 unused.png").find("\"paired_vertices\":3")!=std::string::npos);
     sources.erase(m); // native/untracked same-value write invalidates the witness
     cpu.gpr[4]=d;cpu.gpr[5]=m;cpu.gpr[6]=0x7000;call(0x800161C4,cpu);
