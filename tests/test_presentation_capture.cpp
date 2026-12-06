@@ -6,6 +6,7 @@
 #include "gpu.h"
 #include "presentation_gpu.h"
 #include "gte_presentation.h"
+#include "live_commands.h"
 #include <array>
 #include <algorithm>
 #include <cassert>
@@ -60,7 +61,9 @@ void call(uint32_t address, CPUState& cpu) {
     assert(old_scratch==scratch);
 }
 std::string report(const char* args="") {
-    char out[4096];assert(query(args,out,sizeof out));return out;
+    char out[4096];out[0]=0;const int ok=query(args,out,sizeof out);
+    if(!ok)std::cerr<<"query failed: '"<<args<<"' -> "<<out<<std::endl; // name the failing step
+    assert(ok);return out;
 }
 }
 extern "C" int psx_mod_register_activation_plugin(const char*,PSXModActivationCallback fn) {activation=fn;return 1;}
@@ -73,6 +76,16 @@ extern "C" int pgxp_tag_word_source(uint32_t address,uint32_t expected,uint64_t 
     assert(psx_mod_read_word(address)==expected);sources[address]=token;return 1;
 }
 extern "C" void pgxp_invalidate_all() {sources.clear();}
+// Runtime services the plugin calls for log-only timing/diagnostics (not under test).
+extern "C" uint64_t SDL_GetTicks(void) {return 0;}
+extern "C" void psx_diag_frame_add_interp_ns(uint64_t) {}
+// PSX_X_INTERP_FAST live switch: the test drives it directly (VERIFY = fast result + original compare).
+static psx_live_handler interp_fast_handler=nullptr;
+extern "C" int psx_live_register(const char* key,psx_live_handler handler) {
+    if(!std::strcmp(key,"PSX_X_INTERP_FAST"))interp_fast_handler=handler;
+    return 0;
+}
+extern "C" void ape_presentation_fast_stats(uint64_t*,uint64_t*,uint64_t*,uint64_t*);
 extern "C" void gpu_get_drawing_environment(GpuDrawingEnvironment* out) {*out={};out->area.right=383;out->area.top=fake_env_y;out->area.bottom=fake_env_y+239;out->area.offset_x=5;out->area.offset_y=fake_env_y+7;}
 extern "C" void psx_presentation_gpu_set_provider(PsxPresentationProvider fn,void* user) {provider=fn;provider_user=user;}
 extern "C" void psx_presentation_gpu_set_display_rate(PsxPresentationPrepareFn fn) {display_prepare=fn;}
@@ -202,6 +215,10 @@ static void geometry_control_contract() {
 }
 int main() {
     assert(activation && restore && session_reset && query);
+    // Every live sample below comes from the PSX_X_INTERP_FAST path, and each one
+    // is also computed by the original path and compared field by field.
+    {char msg[96];assert(interp_fast_handler && interp_fast_handler("verify",msg,sizeof msg)==0);
+     assert(interp_fast_handler("bogus",msg,sizeof msg)==-1);}
     geometry_control_contract();
     assert(hooks().size()==37 && hooks().at(0x80016B44).word==0xE88C0000);
     assert(report().find("\"active\":0")!=std::string::npos);
@@ -497,8 +514,10 @@ int main() {
     word(copy_head+12,452u|(8u<<16));
     cpu.gpr[4]=copy_head;call(0x80028CD0,cpu);
     char invalid_feedback[512];
-    assert(!query("gpu render unused.png",invalid_feedback,sizeof invalid_feedback));
-    assert(std::strstr(invalid_feedback,"in-frame texture feedback"));
+    // beca7e5: in-frame texture feedback no longer rejects the whole image; the
+    // primitive samples the texel state left by the previous update (the snapshot
+    // precedes this submission's own copies), so the render succeeds.
+    assert(query("gpu render unused.png",invalid_feedback,sizeof invalid_feedback));
     // An unsupported visible primitive rejects the complete private image;
     // it must never disappear while the supported polygons interpolate.
     const uint32_t line=ot+96;
@@ -603,20 +622,30 @@ int main() {
     // was mistaken for column-scale shear during a camera turn.
     const int16_t turned[10]={2933,0,2866,651,2887,-668,-2722,1256,2785,0};
     uint32_t view[8]={},world[8]={4096,0,4096,0,4096,40,0,500};
-    for(unsigned i=0;i<5;++i)view[i]=uint16_t(turned[i*2]) | uint32_t(uint16_t(turned[i*2+1]))<<16;
-    for(unsigned i=0;i<8;++i){word(0x800E78C0u+i*4,view[i]);word(m+i*4,world[i]);}
-    cpu.gpr[4]=0x800E78C0u;cpu.gpr[5]=m;cpu.gpr[6]=m;call(0x8002FF50,cpu);
-    for(unsigned row=0;row<3;++row) {
-        double sum=0;for(unsigned col=0;col<3;++col)sum+=double(turned[row*3+col])*int32_t(world[5+col]);
-        view[5+row]=uint32_t(int32_t(std::floor(sum/4096)));
+    // Two submissions with that basis. The first pairs with the previous
+    // (unturned) camera: 47.7 degrees in one 30 Hz update is a camera cut
+    // (beca7e5 guard: > 45 degrees), shown natively, never blended. The second
+    // pairs turned with turned: the basis itself must qualify as rigid.
+    for(unsigned pass=0;pass<2;++pass) {
+        for(unsigned i=0;i<5;++i)view[i]=uint16_t(turned[i*2]) | uint32_t(uint16_t(turned[i*2+1]))<<16;
+        for(unsigned i=0;i<8;++i){word(0x800E78C0u+i*4,view[i]);word(m+i*4,world[i]);}
+        cpu.gpr[4]=0x800E78C0u;cpu.gpr[5]=m;cpu.gpr[6]=m;call(0x8002FF50,cpu);
+        for(unsigned row=0;row<3;++row) {
+            double sum=0;for(unsigned col=0;col<3;++col)sum+=double(turned[row*3+col])*int32_t(world[5+col]);
+            view[5+row]=uint32_t(int32_t(std::floor(sum/4096)));
+        }
+        for(unsigned i=0;i<8;++i){word(m+i*4,view[i]);cpu.gte_ctrl[i]=view[i];}
+        call(0x800300A4,cpu);
+        cpu.gpr[4]=d;cpu.gpr[5]=m;cpu.gpr[6]=0x7000;call(0x800161C4,cpu);
+        cpu.gpr[3]=v;cpu.gpr[7]=0;cpu.gpr[9]=3;call(0x80016260,cpu);call(0x8001628C,cpu);
+        for(unsigned i=0;i<3;++i)sources[ot+8+i*4]=gte_source[i];
+        fake_env_y=0;cpu.gpr[4]=ot;call(0x80028CD0,cpu);
+        report("gpu pair-adjacent");
+        if(!pass) {
+            char cut[1024];assert(!query("gpu interpolate 0.5 unused.png",cut,sizeof cut));
+            assert(std::strstr(cut,"camera cut"));
+        }
     }
-    for(unsigned i=0;i<8;++i){word(m+i*4,view[i]);cpu.gte_ctrl[i]=view[i];}
-    call(0x800300A4,cpu);
-    cpu.gpr[4]=d;cpu.gpr[5]=m;cpu.gpr[6]=0x7000;call(0x800161C4,cpu);
-    cpu.gpr[3]=v;cpu.gpr[7]=0;cpu.gpr[9]=3;call(0x80016260,cpu);call(0x8001628C,cpu);
-    for(unsigned i=0;i<3;++i)sources[ot+8+i*4]=gte_source[i];
-    fake_env_y=0;cpu.gpr[4]=ot;call(0x80028CD0,cpu);
-    report("gpu pair-adjacent");
     assert(report("gpu interpolate 0.5 unused.png").find("\"paired_vertices\":3")!=std::string::npos);
     sources.erase(m); // native/untracked same-value write invalidates the witness
     cpu.gpr[4]=d;cpu.gpr[5]=m;cpu.gpr[6]=0x7000;call(0x800161C4,cpu);
@@ -754,5 +783,10 @@ int main() {
     assert(report().find("\"last_rejected\":1")!=std::string::npos);
     session_reset();assert(report().find("\"active\":0")!=std::string::npos);
     assert(!gpu_refs);
+    {
+        uint64_t compares=0,mismatches=0,builds=0,reuses=0;ape_presentation_fast_stats(&compares,&mismatches,&builds,&reuses);
+        std::cout<<"PSX_X_INTERP_FAST verify: compares="<<compares<<" mismatches="<<mismatches<<" pair builds="<<builds<<" alpha reuses="<<reuses<<std::endl;
+        assert(compares>0 && reuses>0 && mismatches==0);
+    }
     std::cout<<"Ape explicit projection capture: read-only, distinct instances, packet lineage, bounded lists, reset PASS\n";
 }

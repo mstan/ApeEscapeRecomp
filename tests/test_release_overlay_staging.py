@@ -164,6 +164,17 @@ def strip_noncode(text):
 def check_contract(repo, fw):
     ps1 = os.path.join(repo, "tools", "package_release.ps1")
     if not os.path.isfile(ps1):
+        # Since upstream f8f9ac3 ("Use shared release packaging for both
+        # platforms and channels") the title has no private packager: it only
+        # declares packaging/release.toml and the framework's shared packager
+        # does the staging. With no private copy there is nothing to drift, so
+        # this title-packager half does not apply (the shared module itself is
+        # still checked by check_module). Said loudly, not hidden.
+        if os.path.isfile(os.path.join(repo, "packaging", "release.toml")):
+            NOTES.append("CONTRACT half SKIPPED: no title packager (tools/"
+                         "package_release.ps1); packaging/release.toml uses the "
+                         "framework's shared packager")
+            return
         fail("contract", "no packager at %s" % ps1)
         return
     with open(ps1, "r", encoding="utf-8", errors="replace") as fh:
