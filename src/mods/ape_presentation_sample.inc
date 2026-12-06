@@ -317,3 +317,73 @@ bool geometry_samples(const Frame& old_frame,const Frame& new_frame,double alpha
     for(const auto& batch:new_frame.batches)if(batch.kind==Subdivision)sample_derived(batch.source,sources,result);
     result.alpha=alpha;return !result.vertices.empty();
 }
+// PSX_X_INTERP_LINES: one GP0 single line (0x40-0x47 mono, 0x50-0x57 shaded)
+// as the same 1-native-pixel quad as the Vulkan line path (line_quad). Endpoints
+// with GTE sources are sampled like polygon corners (near-plane clipped); others
+// stay at the newer frame's native position. false = whole frame fails.
+bool append_interp_line(const Frame& f,const GeometrySamples* geometry,const GpuDrawingEnvironment& env,
+    const Packet& p,const uint32_t* w,float color5,std::vector<PsxPresentationTriangle>& triangles,
+    std::vector<PsxPresentationMaterial>& materials,uint32_t& sampled_triangles,const char*& error) {
+    const unsigned op=w[0]>>24;
+    const bool shaded=(op&16)!=0;
+    PsxPresentationMaterial m{};m.texture_version=f.texture_version;m.filter=f.filter;
+    m.texture_window=env.texture_window;m.texpage=uint16_t(env.mode&511);
+    m.semi=(op&2)?int16_t((env.mode>>5)&3):-1;
+    if(env.mode&(1u<<11))m.flags|=PSX_PRESENTATION_MASK_SET;
+    if(env.mode&(1u<<12))m.flags|=PSX_PRESENTATION_MASK_CHECK;
+    if((env.mode&(1u<<9)) && shaded)m.flags|=PSX_PRESENTATION_DITHER;
+    m.clip[0]=int16_t(env.area.left);m.clip[1]=int16_t(env.area.top);
+    m.clip[2]=int16_t(env.area.right);m.clip[3]=int16_t(env.area.bottom);
+    m.uv_limits[0]=m.uv_limits[1]=255;
+    const uint32_t colors[2]={w[0],shaded?w[2]:w[0]};
+    double px[2],py[2];float col[2][3];
+    for(unsigned i=0;i<2;++i) {
+        const uint32_t xy=w[1+i*(shaded?2u:1u)];
+        px[i]=((int32_t(xy&2047)^1024)-1024);py[i]=((int32_t((xy>>16)&2047)^1024)-1024);
+        for(unsigned k=0;k<3;++k)col[i][k]=float((colors[i]>>(k*8+3))&31)*color5;
+    }
+    if(std::fabs(px[1]-px[0])>=1024 || std::fabs(py[1]-py[0])>=512)return true; // psx_gpu_line_oversize
+    px[0]+=env.area.offset_x;px[1]+=env.area.offset_x;py[0]+=env.area.offset_y;py[1]+=env.area.offset_y;
+    const PsxPresentationSample* a=nullptr;const PsxPresentationSample* b=nullptr;
+    if(geometry && p.source[0] && p.source[1]) {
+        const auto fa=geometry->vertices.find(p.source[0]),fb=geometry->vertices.find(p.source[1]);
+        if(fa!=geometry->vertices.end() && fb!=geometry->vertices.end()) {a=&fa->second;b=&fb->second;}
+    }
+    if(a && b) {
+        auto camera=geometry->camera;camera.center_x+=env.area.offset_x;camera.center_y+=env.area.offset_y;
+        double va[3],vb[3];for(unsigned k=0;k<3;++k) {va[k]=a->view[k];vb[k]=b->view[k];}
+        const double near_z=camera.near_z;
+        if(va[2]<near_z && vb[2]<near_z) {++line_culled;return true;}
+        float ca[3],cb[3];for(unsigned k=0;k<3;++k) {ca[k]=col[0][k];cb[k]=col[1][k];}
+        if(va[2]<near_z || vb[2]<near_z) {
+            const double t=(near_z-va[2])/(vb[2]-va[2]);
+            double* moved=va[2]<near_z?va:vb;float* moved_color=va[2]<near_z?ca:cb;
+            for(unsigned k=0;k<3;++k) {moved[k]=va[k]+(vb[k]-va[k])*t;moved_color[k]=float(ca[k]+(cb[k]-ca[k])*t);}
+        }
+        px[0]=camera.focal_x*va[0]/va[2]+camera.center_x;py[0]=camera.focal_y*va[1]/va[2]+camera.center_y;
+        px[1]=camera.focal_x*vb[0]/vb[2]+camera.center_x;py[1]=camera.focal_y*vb[1]/vb[2]+camera.center_y;
+        if(!std::isfinite(px[0]) || !std::isfinite(py[0]) || !std::isfinite(px[1]) || !std::isfinite(py[1])) {
+            error="invalid sampled line";return false;
+        }
+        for(unsigned k=0;k<3;++k) {col[0][k]=ca[k];col[1][k]=cb[k];}
+        ++line_sampled;++sampled_triangles;
+    } else ++line_native;
+    const double dx=px[1]-px[0],dy=py[1]-py[0],len=dx*dx+dy*dy;
+    double nx=0.5,ny=0.5;
+    if(len>0.0001) {const double il=0.5/std::sqrt(len);nx=-dy*il;ny=dx*il;}
+    PsxPresentationDrawVertex q[4]{};
+    const double qx[4]={px[0]+nx,px[1]+nx,px[1]-nx,px[0]-nx},qy[4]={py[0]+ny,py[1]+ny,py[1]-ny,py[0]-ny};
+    for(unsigned j=0;j<4;++j) {
+        q[j].x=qx[j];q[j].y=qy[j];
+        for(unsigned k=0;k<3;++k)q[j].color[k]=col[(j==1||j==2)?1:0][k];
+        q[j].color[3]=1;
+    }
+    const uint32_t resource=uint32_t(materials.size());materials.push_back(m);
+    const unsigned order[2][3]={{0,1,2},{0,2,3}};
+    for(unsigned j=0;j<2;++j) {
+        PsxPresentationTriangle t{};t.identity=p.address;t.resource=resource;t.flags=PSX_PRESENTATION_AFFINE_UV;
+        for(unsigned k=0;k<3;++k)t.vertices[k]=q[order[j][k]];
+        triangles.push_back(t);
+    }
+    return true;
+}

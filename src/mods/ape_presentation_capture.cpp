@@ -377,6 +377,15 @@ bool retain_source(uint64_t token, unsigned depth = 0) {
     writing->batches.push_back(b); record.copied_submission = writing->serial;
     return true;
 }
+// PSX_X_INTERP_LINES (default OFF): single GP0 lines (0x40-0x47 mono,
+// 0x50-0x57 shaded) are drawn in the interpolated image instead of forcing the
+// whole-image fallback. Endpoints with GTE sources are sampled like polygon
+// corners; others stay at the newer frame's native position.
+bool interp_lines=false;
+std::atomic<uint64_t> line_sampled{0},line_native{0},line_culled{0};
+inline bool plain_line(unsigned op,uint32_t words) {
+    return (op&0xE8u)==0x40u && words==((op&16u)?4u:3u);
+}
 void capture_list(uint32_t head) {
     // Original linked-list addresses establish order. No polygon matching.
     unsigned char visited[0x10000]{};
@@ -437,6 +446,13 @@ void capture_list(uint32_t head) {
                     if (valid == n) ++writing->mapped;
                     else if (valid) ++writing->partial;
                     else ++writing->unknown;
+                } else if (interp_lines && plain_line(op, p.words)) {
+                    for (unsigned i = 0; i < 2; ++i) {
+                        const unsigned offset = 1 + i * ((op & 16u) ? 2u : 1u);
+                        const uint64_t token = pgxp_load_source(p.address + 4 * offset,
+                            writing->commands[p.first + offset]);
+                        if (retain_source(token)) p.source[i] = token;
+                    }
                 }
                 writing->packets.push_back(p);
                 offset += p.words;
@@ -1006,6 +1022,10 @@ bool build_geometry_draws(const Frame& f,const GeometrySamples* geometry,Geometr
             }
             continue;
         }
+        if(interp_lines && plain_line(op,p.words)) {
+            if(!append_interp_line(f,geometry,env,p,w,color5,triangles,materials,sampled_triangles,draws.error))return false;
+            continue;
+        }
         if((op&0xE0u)!=0x20u) { if(op!=0 && op!=1) {if(skipped<8)draws.skipped_ops[skipped]=uint8_t(op);++skipped;++skipped_unsupported_ops[op&255];}continue; }
         const bool texture=(op&4)!=0,shaded=(op&16)!=0;
         const unsigned n=(op&8)?4:3,stride=1+unsigned(texture)+unsigned(shaded);
@@ -1116,6 +1136,8 @@ void report_live() {
     for(unsigned i=0;i<256;++i)if(const auto c=skipped_unsupported_ops[i].load())std::fprintf(stderr," %02X=%llu",i,(unsigned long long)c);
     std::fputs(" | skipped_word_mismatch",stderr);
     for(unsigned i=0;i<256;++i)if(const auto c=skipped_word_mismatch_ops[i].load())std::fprintf(stderr," %02X=%llu",i,(unsigned long long)c);
+    if(interp_lines)std::fprintf(stderr," | lines sampled=%llu native=%llu culled=%llu",(unsigned long long)line_sampled.load(),
+        (unsigned long long)line_native.load(),(unsigned long long)line_culled.load());
     std::fputc('\n',stderr);std::fflush(stderr);
 }
 uint64_t render_live_sample(const Frame& old, const Frame& now, double alpha) {
@@ -1566,6 +1588,11 @@ extern "C" int ape_geometry_control_frame_allowed(CPUState* cpu,uint32_t entry) 
 #endif
 }
 PSX_MOD_CONSTRUCTOR(ape_register_presentation_capture) {
+    {
+        const char* lines=std::getenv("PSX_X_INTERP_LINES");
+        interp_lines=lines && *lines && std::strcmp(lines,"0")!=0;
+        std::fprintf(stderr,"[interp] PSX_X_INTERP_LINES %s (GP0 lines drawn in interpolated frames)\n",interp_lines?"ON":"OFF");
+    }
     psx_presentation_gpu_set_provider(live_present,nullptr);
     psx_mod_register_activation_plugin(Plugin, activate_live);
     psx_mod_register_session_reset_plugin(Plugin, deactivate);
