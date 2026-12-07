@@ -890,6 +890,18 @@ void reproject_unknown(const Frame& f,const FastPair& p,GeometrySamples& result)
         std::fflush(stderr);win_ms=now_ms;
     }
 }
+// PSX_X_INTERP_OVERLAY_NATIVE (OFF by default; live key PSX_X_INTERP_OVERLAY_NATIVE=0|1). A mod overlay drawn with
+// direct GP0 writes at vblank (the Quick Gadget Select row, ape_quick_gadget_select_plugin.c) is not part of the
+// game's display list, so the interpolated image has no row: with 60 FPS on it showed in every other presented
+// frame (30 Hz flicker). With the switch ON, while such an overlay is on screen the pair is refused ("mod overlay
+// drawn outside the display list") and the native frame is shown: the row is steady, the scene runs at 30 FPS
+// only while the row is open. The plugin publishes its state through ape_interp_overlay_active (null when the
+// plugin is not linked, e.g. in unit tests).
+} // namespace (reopened below)
+extern "C" { int (*ape_interp_overlay_active)(void)=nullptr; }
+namespace {
+std::atomic<bool> interp_overlay_native{false};
+std::atomic<uint64_t> interp_overlay_refused{0};
 uint64_t interp_fast_total[3]{}; // compares, builds, reuses since boot (the windows above reset)
 // Entry point used by every caller. The fast path serves only the live pair (the published frames),
 // read like prepare_display_sample reads them: on the GL owner, or by a debug command that holds
@@ -898,6 +910,9 @@ bool geometry_samples(const Frame& old_frame,const Frame& new_frame,double alpha
     report_split();
     const int mode=interp_fast_mode.load();
     const bool live_pair=mode && &new_frame==published.get() && &old_frame==previous_gpu_frame.get();
+    if(interp_overlay_native.load(std::memory_order_relaxed) && ape_interp_overlay_active && ape_interp_overlay_active()) {
+        ++interp_overlay_refused;result.vertices.map->clear();result.error="mod overlay drawn outside the display list";return false;
+    }
     if(!live_pair)return geometry_samples_original(old_frame,new_frame,alpha,result);
     const uint64_t builds=interp_fast_builds.load(),reuses=interp_fast_reuses.load();
     const GeometrySamples* fast=nullptr;
@@ -951,6 +966,21 @@ struct InterpReprojectInit {
         psx_live_register("PSX_X_INTERP_REPROJECT",interp_reproject_live);
     }
 } interp_reproject_init;
+int interp_overlay_live(const char* value,char* msg,size_t cap) {
+    if(!value || (std::strcmp(value,"0") && std::strcmp(value,"1")))return -1;
+    const bool on=value[0]=='1',was=interp_overlay_native.exchange(on);
+    std::snprintf(msg,cap,"native frames while a vblank mod overlay is shown %s (was %s)",on?"ON":"OFF",was?"ON":"OFF");return 0;
+}
+struct InterpOverlayInit {
+    InterpOverlayInit() {
+        const char* value=std::getenv("PSX_X_INTERP_OVERLAY_NATIVE");
+        interp_overlay_native=value && *value && std::strcmp(value,"0")!=0;
+        std::fprintf(stderr,"[interp] PSX_X_INTERP_OVERLAY_NATIVE %s (native frames while the Quick Gadget Select row is open; live key PSX_X_INTERP_OVERLAY_NATIVE=0|1)%c",
+            interp_overlay_native.load()?"ON":"OFF",10);
+        std::fflush(stderr);
+        psx_live_register("PSX_X_INTERP_OVERLAY_NATIVE",interp_overlay_live);
+    }
+} interp_overlay_init;
 } // namespace (reopened below)
 // Test accessor: PSX_X_INTERP_REPROJECT round trip. A native corner re-projected into the same camera must land on
 // the same screen point; into a camera turned/moved, it must equal the explicit world transform. Returns the worst

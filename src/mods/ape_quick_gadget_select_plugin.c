@@ -642,7 +642,13 @@ static void ape_quick_gadget_select_vblank(void) {
     }
 }
 
+/* Read by the geometry interpolation (PSX_X_INTERP_OVERLAY_NATIVE in ape_presentation_sample.inc): the row is
+ * drawn with direct GP0 writes, outside the display list an interpolated image is built from. */
+extern int (*ape_interp_overlay_active)(void);
+static int ape_quick_select_row_visible(void) { return g_quick_select_active ? 1 : 0; }
+
 PSX_MOD_CONSTRUCTOR(ape_register_quick_gadget_select_plugin) {
+    ape_interp_overlay_active = ape_quick_select_row_visible;
     (void)psx_mod_register_vblank_plugin(
         "ape.gadgets.quick-select", ape_quick_gadget_select_vblank);
 }
