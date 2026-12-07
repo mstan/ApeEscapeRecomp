@@ -35,13 +35,13 @@ static std::string effective(const Plan& p, const Env& env, const char* key) {
 }
 
 int main() {
-    // option value parsing (unknown/empty -> manifest default "display")
+    // option value parsing (unknown/empty -> manifest default "60")
     CHECK(parse_rate("display") == Rate::Display);
     CHECK(parse_rate("half") == Rate::Half);
     CHECK(parse_rate("60") == Rate::Sixty);
-    CHECK(parse_rate("") == Rate::Display);
-    CHECK(parse_rate(nullptr) == Rate::Display);
-    CHECK(parse_rate("bogus") == Rate::Display);
+    CHECK(parse_rate("") == Rate::Sixty);
+    CHECK(parse_rate(nullptr) == Rate::Sixty);
+    CHECK(parse_rate("bogus") == Rate::Sixty);
     CHECK(!std::strcmp(rate_name(Rate::Half), "half"));
 
     const Env none;

@@ -25,7 +25,7 @@ label = "Frame rate"
 description = "Vulkan only; OpenGL always shows 60 FPS. Half refresh rate suits a 120 Hz or faster screen that can't hold full rate. Applies on the next start."
 group = "Display"
 type = "choice"
-default = "display"
+default = "60"
 
 [[option.choice]]
 value = "display"

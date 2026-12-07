@@ -52,10 +52,10 @@ int main(int argc, char** argv) {
         const auto rate = std::find_if(capture.options.begin(), capture.options.end(),
             [](const auto& o) {return o.id == "frame_rate";});
         if (rate == capture.options.end() || rate->feature_id != "geometry-interpolation" ||
-            rate->type != PSXRecompV4::ModOptionType::Choice || rate->default_value != "display" ||
+            rate->type != PSXRecompV4::ModOptionType::Choice || rate->default_value != "60" ||
             rate->choices.size() != 3 || rate->choices[0].value != "display" ||
             rate->choices[1].value != "half" || rate->choices[2].value != "60")
-            return fail("geometry interpolation needs frame_rate display/half/60 (default display)");
+            return fail("geometry interpolation needs frame_rate display/half/60 (default 60)");
         if (fs::exists(fs::path(argv[2]) / "packages/ape.development.scene-capture"))
             return fail("development capture package must not remain in the catalog");
     }

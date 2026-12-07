@@ -21,8 +21,8 @@ enum class Rate { Display, Half, Sixty };
 // Option value -> rate. Empty/unknown values fall back to the manifest default.
 inline Rate parse_rate(const char* v) {
     if (v && !std::strcmp(v, "half")) return Rate::Half;
-    if (v && !std::strcmp(v, "60")) return Rate::Sixty;
-    return Rate::Display;
+    if (v && !std::strcmp(v, "display")) return Rate::Display;
+    return Rate::Sixty;
 }
 inline const char* rate_name(Rate r) {
     return r == Rate::Half ? "half" : r == Rate::Sixty ? "60" : "display";
@@ -62,7 +62,7 @@ struct Entry {
 };
 struct Plan {
     bool enabled = false;
-    Rate rate = Rate::Display;
+    Rate rate = Rate::Sixty;
     Entry entries[kSwitchCount + 2];
     int count = 0, from_mod = 0, from_env = 0;
 };
