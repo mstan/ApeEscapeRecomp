@@ -1541,8 +1541,8 @@ uint64_t interp_fast_total[3]{}; // compares, builds, reuses since boot (the win
 // Outside play a "shot" (same phase, no camera cut) could alternate between interpolated pairs and pairs that
 // fall back to the native frame (opening: "unknown geometry failure" = nothing paired, display binding/pair
 // gaps): the image flips between the high-res geometry render and the native frame several times per second.
-// ON: in every phase except play (3/4/5), once a pair of the shot is shown native (any refusal, or a pair the
-// guards dropped before sampling), every later pair of that shot is native too, until the next shot boundary
+// ON: in every phase except play (3/4/5), once a shot that has shown interpolated pairs shows a native pair (any
+// refusal, or a pair the guards dropped before sampling), every later pair of that shot is native too, until the next shot boundary
 // (phase change, camera cut, title reset). Optional recovery: PSX_X_INTERP_SHOT_HOLD_RECOVER=n (default 0 =
 // never) re-enables interpolation after n consecutive good pairs (one switch, not flicker).
 // The verdict is made once per pair (first sample, the emulation thread's midpoint) and reused for every
@@ -1555,7 +1555,7 @@ std::atomic<uint32_t> interp_shot_recover{0};
 std::atomic<uint64_t> sprite_guarded{0}; // PSX_X_INTERP_SPRITE_GUARD refusals (below)
 struct ShotState {
     uint64_t epoch=0,last_serial=0;uint32_t last_phase=~0u;
-    bool held=false,last_shown=false,have=false,last_cut=false;uint32_t ok_run=0;
+    bool held=false,last_shown=false,have=false,last_cut=false,shown_in_shot=false;uint32_t ok_run=0;
     uint64_t verdict_serial=0;bool verdict_shown=false;
 };
 ShotState shot_state;
@@ -1571,12 +1571,14 @@ bool shot_decide(ShotState& st,bool hold_on,uint32_t recover,uint64_t epoch,uint
     const bool gap=st.have && !boundary && st.last_serial!=old_serial; // pairs in between were native (early refusal)
     if(gap)++ss.gaps;
     if(boundary || shot_play_phase(new_phase)) {st.held=false;st.ok_run=0;}
-    if(gap && !shot_play_phase(new_phase)) {st.held=true;st.ok_run=0;}
-    if(!raw_ok && !cut && !shot_play_phase(new_phase)) {st.held=true;st.ok_run=0;}
+    if(boundary)st.shown_in_shot=false;
+    // a native pair only holds the shot once it has shown interpolated pairs (a shot that starts native and then
+    // turns interpolated switches once, at its start; no flicker)
+    if((gap || (!raw_ok && !cut)) && !shot_play_phase(new_phase) && st.shown_in_shot) {st.held=true;st.ok_run=0;}
     if(raw_ok) {++st.ok_run;if(st.held && recover && st.ok_run>recover)st.held=false;}
     const bool shown=raw_ok && !(hold_on && st.held);
     if(!shown && raw_ok)++ss.held;
-    if(shown)++ss.shown;
+    if(shown) {++ss.shown;st.shown_in_shot=true;}
     // flicker: a change of the shown state inside a shot; a gap counts as native shown in between
     if(st.have && !boundary && !st.last_cut) { // the pair right after a cut starts the new shot
         if(gap) ss.flips+=(st.last_shown?1:0)+(shown?1:0);
@@ -1676,6 +1678,12 @@ bool frame_offtop_sprite(const Frame& f) {
 }
 bool geometry_samples_unheld(const Frame& old_frame,const Frame& new_frame,double alpha,GeometrySamples& result);
 bool geometry_samples(const Frame& old_frame,const Frame& new_frame,double alpha,GeometrySamples& result) {
+    // A pair already judged held is refused without building its geometry again (the UT sampler asks for every
+    // sample of the pair; measured S cpu 1288 vs 312 Mcyc/s in the held fly-in window before this).
+    if(interp_shot_hold.load(std::memory_order_relaxed) && &new_frame==published.get() && &old_frame==previous_gpu_frame.get() &&
+        shot_state.verdict_serial==new_frame.serial+1 && shot_state.epoch==new_frame.epoch && shot_state.held && !shot_state.verdict_shown) {
+        result.paired=0;result.error="shot held native";return false;
+    }
     bool ok=geometry_samples_unheld(old_frame,new_frame,alpha,result);
     // Only the live pair carries shot state (debug commands on copied frames are not judged).
     if(&new_frame!=published.get() || &old_frame!=previous_gpu_frame.get())return ok;
@@ -2312,6 +2320,9 @@ extern "C" int ape_presentation_shot_selftest() {
     // epoch change (title reset) is a boundary
     st=ShotState{};pair(true,0,false);
     check(shot_decide(st,true,0,2,s,s+1,0,0,true,false),15);
+    // a shot that starts with native pairs turns interpolated once and is not held by them
+    st=ShotState{};check(!pair(true,7,false) && !pair(true,7,false) && pair(true,7,true) && pair(true,7,true),23);
+    check(!pair(true,7,false) && !pair(true,7,true),24);   // ...but a later native pair holds it
     // flip counting: a cut and the first pair after it are not flicker; a held pair inside the shot is one flip
     st=ShotState{};for(auto& x:shot_stats)x=ShotStats{};
     pair(true,0,true);pair(true,0,true);pair(true,0,false,true);pair(true,0,true);pair(true,0,true);
