@@ -45,6 +45,65 @@ bool camera_lens(const Batch& ref,double scale[3]) {
     }
     return scale[2]==1 && !ref.lens[5] && !ref.lens[6] && !ref.lens[7];
 }
+// PSX_X_INTERP_BONE_POSE (OFF by default; live key PSX_X_INTERP_BONE_POSE=0|1). A skeletal vertex is sampled as a
+// point of its object root (world_root): its root-local position is blended LINEARLY between the two updates. A bone
+// that turns fast between two 30 Hz updates (Spike's arm and the Stun Club in a swing, the net, the punch glove)
+// then moves along the chord instead of the arc: the club shrinks toward the hand and the hand cuts the corner in
+// the in-between image (a 90 degree step loses 29% of the radius, 180 degrees collapses to the pivot). With the
+// switch ON, a skeletal vertex is a point of its own BONE: the object pose is the bone's world transform (the
+// projected GTE matrix of that batch taken back through the explicit camera, exactly like the vertex itself), so
+// the sampler slerps the bone and the vertex keeps its length. The vertex's bone-local position is recomputed
+// from its exact world position, so both endpoints (alpha 0 and 1) stay the original native positions. A bone
+// matrix that is not rotation x scale (shear) keeps the root pose. The topology id differs between the two modes,
+// so a root-mode vertex is never blended with a bone-mode one (it takes the newer position, as an unpaired vertex).
+std::atomic<bool> interp_bone_pose{false};
+std::atomic<uint64_t> bone_pose_used{0},bone_pose_fail{0};
+// World position of a local input point of batch b under the frame camera (the same path as source_object).
+bool batch_world_point(const Batch& b,const PsxPresentationCamera& camera,const double inverse_view[9],const double lens[3],
+    const double input[3],double world[3]) {
+    double view[3],calibrated[3]={};
+    for(unsigned row=0;row<3;++row) {
+        view[row]=int32_t(b.matrix[5+row]);
+        for(unsigned col=0;col<3;++col) {
+            const unsigned index=row*3+col;
+            view[row]+=double(int16_t(b.matrix[index/2]>>((index&1)*16)))*input[col]/4096.0;
+        }
+        view[row]/=lens[row];
+    }
+    for(unsigned row=0;row<3;++row)for(unsigned col=0;col<3;++col)calibrated[row]+=inverse_view[row*3+col]*view[col];
+    return psx_presentation_pose_point(&camera.pose,calibrated,0,world)!=0;
+}
+bool bone_world_pose(const Batch& b,const PsxPresentationCamera& camera,const double inverse_view[9],const double lens[3],
+    PsxPresentationPose& pose) {
+    const double zero[3]={0,0,0};double origin[3],linear[9];
+    if(!batch_world_point(b,camera,inverse_view,lens,zero,origin))return false;
+    for(unsigned col=0;col<3;++col) {
+        double unit[3]={0,0,0},point[3];unit[col]=4096;
+        if(!batch_world_point(b,camera,inverse_view,lens,unit,point))return false;
+        for(unsigned row=0;row<3;++row)linear[row*3+col]=(point[row]-origin[row])/4096.0;
+    }
+    pose={};
+    if(psx_presentation_pose_from_matrix(&pose,linear,origin,0))return true;
+    // Sheared (squash/stretch or fixed-point drift beyond the strict check): use the nearest orthogonal frame
+    // (Gram-Schmidt from the first column) with the column lengths. Exact endpoints do not depend on it: the
+    // vertex's local position is recomputed from its exact world position under this pose.
+    double c[3][3],len[3];
+    for(unsigned col=0;col<3;++col) {for(unsigned row=0;row<3;++row)c[col][row]=linear[row*3+col];len[col]=std::sqrt(c[col][0]*c[col][0]+c[col][1]*c[col][1]+c[col][2]*c[col][2]);}
+    if(!(len[0]>1e-6) || !(len[1]>1e-6) || !(len[2]>1e-6))return false;
+    const double det=c[0][0]*(c[1][1]*c[2][2]-c[1][2]*c[2][1])-c[1][0]*(c[0][1]*c[2][2]-c[0][2]*c[2][1])+c[2][0]*(c[0][1]*c[1][2]-c[0][2]*c[1][1]);
+    double e0[3],e1[3],e2[3];
+    for(unsigned k=0;k<3;++k)e0[k]=c[0][k]/len[0];
+    const double d01=e0[0]*c[1][0]+e0[1]*c[1][1]+e0[2]*c[1][2];
+    for(unsigned k=0;k<3;++k)e1[k]=c[1][k]-d01*e0[k];
+    const double l1=std::sqrt(e1[0]*e1[0]+e1[1]*e1[1]+e1[2]*e1[2]);if(!(l1>1e-9))return false;
+    for(unsigned k=0;k<3;++k)e1[k]/=l1;
+    e2[0]=e0[1]*e1[2]-e0[2]*e1[1];e2[1]=e0[2]*e1[0]-e0[0]*e1[2];e2[2]=e0[0]*e1[1]-e0[1]*e1[0];
+    const double sign=det<0?-1:1; // keep a mirrored bone mirrored (pose_from_matrix folds it into scale x)
+    double fixed[9];
+    for(unsigned row=0;row<3;++row) {fixed[row*3]=e0[row]*len[0];fixed[row*3+1]=e1[row]*len[1];fixed[row*3+2]=sign*e2[row]*len[2];}
+    pose={};
+    return psx_presentation_pose_from_matrix(&pose,fixed,origin,0)!=0;
+}
 // diag (PSX_RUNTIME_PERF_DIAG=1): why a frame has no original world-camera binding.
 // At most one line per second: [camref-miss] t=..s side=old|new serial phase batches kinds=Sk/Rg/Wd/Tw/Te/Sd
 // dom0/1/2 (root_domain over skeletal+rigid), dom1_life (dom1 with a lifetime), dom1_req (dom1+lifetime and
@@ -205,27 +264,79 @@ bool frame_camera(const Batch& ref,PsxPresentationCamera& camera,bool force_gene
     return camera.focal_x>0;
 }
 using VertexKey=std::tuple<uint64_t,uint32_t,uint32_t,uint32_t,uint32_t,uint32_t>;
-struct VertexRef { const Batch* batch=nullptr;unsigned corner=0;bool ambiguous=false; };
+struct VertexRef { const Batch* batch=nullptr;unsigned corner=0;bool ambiguous=false;bool drawn=false; };
 using VertexMap=std::map<VertexKey,VertexRef>;
 VertexKey vertex_key(const Batch& b,unsigned corner) {
     return {b.lifetime,b.descriptor&0x1FFFFFFFu,b.asset,b.bone,b.source_vertex[corner],b.kind};
 }
+// PSX_X_INTERP_DRAWN_KEY (OFF by default; live key PSX_X_INTERP_DRAWN_KEY=0|1). A vertex key (object lifetime,
+// descriptor, asset, bone, vertex index) seen twice in one submission with different matrices was ambiguous, so
+// none of its polygons got a sample: they were drawn at the newer frame's native position (30 Hz) inside the
+// interpolated image. Measured (Fossil Field, Stun Club swing): Spike's skeleton is projected twice per
+// submission with the same root and slightly different bone matrices, and only the SECOND projection's tokens
+// are in the display list; the same holds for the monkeys (shared mailbox template) and the camera-domain World
+// props: ~60% of Spike's textured triangles, most monkey triangles and many prop triangles stayed at 30 Hz.
+// With the switch ON a conflict is resolved by lineage: the projection whose source token is referenced by the
+// submitted packets (directly or as a subdivision parent: the same `required` set that selects the camera
+// reference) wins over projections that nothing draws. Two drawn projections with different data stay
+// ambiguous (e.g. one rigid prop model instanced at several places), as before.
+std::atomic<bool> interp_drawn_key{false};
+// PSX_X_INTERP_OWN_POSE (OFF by default; live key PSX_X_INTERP_OWN_POSE=0|1). Skeletal/rigid projections whose root
+// matrix was not composed from the world camera at 0x8002FF50 (root_domain 0) were never sampled: their polygons
+// stayed at the newer frame's native position (30 Hz) inside the interpolated image. Measured: the Stun Club
+// (rigid 800EC060 handle, 800EC0F0 glowing blade) is drawn this way, its matrix built from Spike's hand, so in a
+// swing the club stepped at 30 Hz while Spike's body (camera domain) moved at 60 Hz. With the switch ON such a
+// projection (with a lifetime witness, same camera/lens/projection words as the frame's camera reference) is
+// sampled as an object whose pose is its own projected GTE matrix taken back through the explicit camera (the
+// object's exact world transform when it lives in the world camera's view; bone_world_pose). Polygons the UI
+// prepass marks as presented UI never use samples, as before.
+std::atomic<bool> interp_own_pose{false};
+bool admitted_source(const Batch& b,bool own_pose) {
+    if(b.kind==Subdivision)return false;
+    if((b.kind==Skeletal || b.kind==Rigid) && b.root_domain!=1)return own_pose && b.root_domain==0 && b.lifetime;
+    return true;
+}
+// Merge one more (batch, corner) with the same key into ref. same = matrix, world_root and input all equal.
+void merge_vertex_ref(VertexRef& ref,const Batch& b,unsigned corner,bool same,bool drawn,bool drawn_key) {
+    if(same) {if(drawn_key && drawn && !ref.drawn) {ref.batch=&b;ref.corner=corner;ref.drawn=true;}return;}
+    if(!drawn_key || (ref.drawn && drawn)) {ref.ambiguous=true;return;}
+    if(ref.drawn)return;
+    if(drawn) {ref.batch=&b;ref.corner=corner;ref.ambiguous=false;ref.drawn=true;return;}
+    ref.ambiguous=true;
+}
+bool same_vertex_data(const Batch& b,unsigned i,const Batch& other,unsigned c) {
+    return !std::memcmp(b.matrix,other.matrix,sizeof b.matrix) && !std::memcmp(b.world_root,other.world_root,sizeof b.world_root) &&
+        b.input[i*2]==other.input[c*2] && b.input[i*2+1]==other.input[c*2+1];
+}
+// Batch sources referenced by the submitted packets, following subdivision parents (camera_reference's set).
+std::unordered_set<uint64_t> drawn_sources(const Frame& frame) {
+    std::unordered_map<uint64_t,const Batch*> sources;
+    for(const auto& batch:frame.batches)sources.emplace(batch.source,&batch);
+    std::unordered_set<uint64_t> required;std::vector<uint64_t> pending;
+    for(const auto& packet:frame.packets)for(uint64_t token:packet.source)if(token)pending.push_back(token&~uint64_t(3));
+    while(!pending.empty()) {
+        const uint64_t id=pending.back();pending.pop_back();
+        if(!required.insert(id).second)continue;
+        const auto found=sources.find(id);
+        if(found!=sources.end() && found->second->kind==Subdivision)
+            for(uint64_t token:found->second->parents)if(token)pending.push_back(token&~uint64_t(3));
+    }
+    return required;
+}
 VertexMap vertex_map(const Frame& f,const Batch& ref) {
     VertexMap result;
+    const bool drawn_key=interp_drawn_key.load(std::memory_order_relaxed),own_pose=interp_own_pose.load(std::memory_order_relaxed);
+    std::unordered_set<uint64_t> drawn;if(drawn_key)drawn=drawn_sources(f);
     for(const auto& b:f.batches) {
-        if(b.kind==Subdivision || ((b.kind==Skeletal || b.kind==Rigid) && b.root_domain!=1) ||
+        if(!admitted_source(b,own_pose) ||
             std::memcmp(b.lens,ref.lens,sizeof b.lens) ||
             std::memcmp(b.camera,ref.camera,sizeof b.camera) || std::memcmp(b.projection,ref.projection,sizeof b.projection))continue;
+        const bool is_drawn=drawn_key && drawn.count(b.source);
         for(unsigned i=0;i<b.vertex_count;++i) {
             if(!(b.presentation_valid&(1u<<i)))continue;
             const auto key=vertex_key(b,i);const auto found=result.find(key);
-            if(found==result.end())result.emplace(key,VertexRef{&b,i,false});
-            else {
-                const auto& other=*found->second.batch;const unsigned c=found->second.corner;
-                if(std::memcmp(b.matrix,other.matrix,sizeof b.matrix) ||
-                    std::memcmp(b.world_root,other.world_root,sizeof b.world_root) ||
-                    b.input[i*2]!=other.input[c*2] || b.input[i*2+1]!=other.input[c*2+1])found->second.ambiguous=true;
-            }
+            if(found==result.end())result.emplace(key,VertexRef{&b,i,false,is_drawn});
+            else merge_vertex_ref(found->second,b,i,same_vertex_data(b,i,*found->second.batch,found->second.corner),is_drawn,drawn_key);
         }
     }
     return result;
@@ -237,13 +348,15 @@ bool source_object(const VertexRef& source,const PsxPresentationCamera& camera,c
     object={};object.identity=identity;object.lifetime=b.lifetime;
     object.topology=uint64_t(b.asset)<<32 | b.bone;
     object.pose.rotation[0]=1;for(unsigned i=0;i<3;++i)object.pose.scale[i]=1;
+    const bool own=(b.kind==Skeletal || b.kind==Rigid) && !b.root_domain && b.lifetime && interp_own_pose.load(std::memory_order_relaxed);
     if(b.root_domain) {
         if(!matrix_pose(b.world_root,false,object.pose))return false;
-    } else object.flags|=PSX_PRESENTATION_NATIVE;
+    } else if(!own)object.flags|=PSX_PRESENTATION_NATIVE;
     if(!b.lifetime)object.flags|=PSX_PRESENTATION_NATIVE;
     const int16_t input[3]={int16_t(b.input[corner*2]),int16_t(b.input[corner*2]>>16),int16_t(b.input[corner*2+1])};
     double view[3],world[3],local[3],lens[3];
     if(!camera_lens(b,lens))return false;
+    if(own && !bone_world_pose(b,camera,inverse_view,lens,object.pose))return false;
     for(unsigned row=0;row<3;++row) {
         view[row]=int32_t(b.matrix[5+row]);
         for(unsigned col=0;col<3;++col) {
@@ -257,8 +370,12 @@ bool source_object(const VertexRef& source,const PsxPresentationCamera& camera,c
     double calibrated[3]={};
     for(unsigned row=0;row<3;++row)for(unsigned col=0;col<3;++col)
         calibrated[row]+=inverse_view[row*3+col]*view[col];
-    if(!psx_presentation_pose_point(&camera.pose,calibrated,0,world) ||
-        !psx_presentation_pose_point(&object.pose,world,1,local))return false;
+    if(!psx_presentation_pose_point(&camera.pose,calibrated,0,world))return false;
+    if(b.kind==Skeletal && b.root_domain && b.lifetime && interp_bone_pose.load(std::memory_order_relaxed)) {
+        PsxPresentationPose bone;
+        if(bone_world_pose(b,camera,inverse_view,lens,bone)) {object.pose=bone;object.topology=~object.topology;}
+    }
+    if(!psx_presentation_pose_point(&object.pose,world,1,local))return false;
     for(unsigned i=0;i<3;++i) {
         vertices[i]={};for(unsigned k=0;k<3;++k)vertices[i].position[k]=local[k];vertices[i].rgba=0xFFFFFFFFu;
     }
@@ -374,8 +491,8 @@ bool geometry_samples_original(const Frame& old_frame,const Frame& new_frame,dou
     for(size_t i=0;i<samples.size();i+=3) {
         sampled_ids.emplace(samples[i].identity,samples[i]);if(samples[i].interpolated)++result.paired;
     }
-    for(const auto& batch:new_frame.batches)if(batch.kind!=Subdivision &&
-        !((batch.kind==Skeletal || batch.kind==Rigid) && batch.root_domain!=1))
+    const bool own_pose=interp_own_pose.load(std::memory_order_relaxed);
+    for(const auto& batch:new_frame.batches)if(admitted_source(batch,own_pose))
         for(unsigned i=0;i<batch.vertex_count;++i) {
             const auto id=identities.find(vertex_key(batch,i));
             // Only a source admitted into the exact current camera domain can
@@ -450,18 +567,23 @@ struct FastFrame {
     // shared by every vertex of the batch. state bit0/1 = pose known/ok, bit2/3 = lens known/ok.
     std::vector<uint8_t> batch_state;
     std::vector<PsxPresentationPose> batch_pose;
+    // PSX_X_INTERP_BONE_POSE: per batch bone pose under objects_camera (state bit4/5 = known/ok; cleared with
+    // the objects when the camera or the switch changes).
+    std::vector<PsxPresentationPose> batch_bone_pose;bool objects_bone=false;
     struct Lens3 {double v[3];};std::vector<Lens3> batch_lens;
+    bool drawn_key=false,own_pose=false; // PSX_X_INTERP_DRAWN_KEY / _OWN_POSE state the vertex table was built with
     bool matches(const Frame& f) const {
-        return frame==&f && serial==f.serial && epoch==f.epoch && batch_count==f.batches.size() && packet_count==f.packets.size();
+        return drawn_key==interp_drawn_key.load(std::memory_order_relaxed) && own_pose==interp_own_pose.load(std::memory_order_relaxed) && frame==&f && serial==f.serial && epoch==f.epoch && batch_count==f.batches.size() && packet_count==f.packets.size();
     }
 };
 FastFrame fast_frames[3];
 uint64_t fast_clock=0;
 void fast_frame_build(FastFrame& w,const Frame& f) {
     w.frame=&f;w.serial=f.serial;w.epoch=f.epoch;w.batch_count=f.batches.size();w.packet_count=f.packets.size();
+    w.drawn_key=interp_drawn_key.load(std::memory_order_relaxed);w.own_pose=interp_own_pose.load(std::memory_order_relaxed);
     w.ref=nullptr;w.sources.clear();w.keys.clear();w.refs.clear();w.emits.clear();w.derived_tokens.clear();
     w.objects_valid=false;w.objects.clear();
-    w.batch_state.assign(f.batches.size(),0);w.batch_pose.resize(f.batches.size());w.batch_lens.resize(f.batches.size());
+    w.batch_state.assign(f.batches.size(),0);w.batch_pose.resize(f.batches.size());w.batch_bone_pose.resize(f.batches.size());w.batch_lens.resize(f.batches.size());
     // camera_reference(), with the source table kept for sample_derived.
     w.sources.resize(f.batches.size());
     for(size_t i=0;i<f.batches.size();++i)w.sources[i]={f.batches[i].source,uint32_t(i)};
@@ -496,9 +618,9 @@ void fast_frame_build(FastFrame& w,const Frame& f) {
     const Batch& ref=*w.ref;
     // vertex_map(): same admission and first-wins/ambiguity rules, sorted vector instead of std::map.
     struct Entry {VertexKey key;uint32_t order;};
-    std::vector<Entry> entries;
+    std::vector<Entry> entries;const bool own_pose=w.own_pose;
     for(const auto& b:f.batches) {
-        if(b.kind==Subdivision || ((b.kind==Skeletal || b.kind==Rigid) && b.root_domain!=1) ||
+        if(!admitted_source(b,own_pose) ||
             std::memcmp(b.lens,ref.lens,sizeof b.lens) ||
             std::memcmp(b.camera,ref.camera,sizeof b.camera) || std::memcmp(b.projection,ref.projection,sizeof b.projection))continue;
         for(unsigned i=0;i<b.vertex_count;++i) {
@@ -510,14 +632,12 @@ void fast_frame_build(FastFrame& w,const Frame& f) {
     std::stable_sort(entries.begin(),entries.end(),[](const Entry& x,const Entry& y) {return x.key<y.key;});
     for(size_t i=0;i<entries.size();++i) {
         const FastEmit& e=w.emits[entries[i].order];
+        const bool is_drawn=w.drawn_key && w.required[size_t(e.batch-f.batches.data())];
         if(!i || entries[i-1].key<entries[i].key) {
-            w.keys.push_back(entries[i].key);w.refs.push_back(VertexRef{e.batch,e.corner,false});
+            w.keys.push_back(entries[i].key);w.refs.push_back(VertexRef{e.batch,e.corner,false,is_drawn});
         } else {
             VertexRef& first=w.refs.back();
-            const Batch& b=*e.batch;const Batch& other=*first.batch;const unsigned c=first.corner,k=e.corner;
-            if(std::memcmp(b.matrix,other.matrix,sizeof b.matrix) ||
-                std::memcmp(b.world_root,other.world_root,sizeof b.world_root) ||
-                b.input[k*2]!=other.input[c*2] || b.input[k*2+1]!=other.input[c*2+1])first.ambiguous=true;
+            merge_vertex_ref(first,*e.batch,e.corner,same_vertex_data(*e.batch,e.corner,*first.batch,first.corner),is_drawn,w.drawn_key);
         }
         w.emits[entries[i].order].slot=uint32_t(w.keys.size()-1);
     }
@@ -539,6 +659,7 @@ bool fast_source_object(FastFrame& w,const VertexRef& source,const PsxPresentati
     object={};object.lifetime=b.lifetime;
     object.topology=uint64_t(b.asset)<<32 | b.bone;
     object.pose.rotation[0]=1;for(unsigned i=0;i<3;++i)object.pose.scale[i]=1;
+    const bool own=(b.kind==Skeletal || b.kind==Rigid) && !b.root_domain && b.lifetime && w.own_pose;
     if(b.root_domain) {
         if(!(state&1)) {
             PsxPresentationPose pose=object.pose;
@@ -546,7 +667,7 @@ bool fast_source_object(FastFrame& w,const VertexRef& source,const PsxPresentati
         }
         if(!(state&2))return false;
         object.pose=w.batch_pose[index];
-    } else object.flags|=PSX_PRESENTATION_NATIVE;
+    } else if(!own)object.flags|=PSX_PRESENTATION_NATIVE;
     if(!b.lifetime)object.flags|=PSX_PRESENTATION_NATIVE;
     const int16_t input[3]={int16_t(b.input[corner*2]),int16_t(b.input[corner*2]>>16),int16_t(b.input[corner*2+1])};
     double view[3],world[3],local[3];
@@ -564,13 +685,25 @@ bool fast_source_object(FastFrame& w,const VertexRef& source,const PsxPresentati
     double calibrated[3]={};
     for(unsigned row=0;row<3;++row)for(unsigned col=0;col<3;++col)
         calibrated[row]+=inverse_view[row*3+col]*view[col];
-    if(!psx_presentation_pose_point(&camera.pose,calibrated,0,world) ||
-        !psx_presentation_pose_point(&object.pose,world,1,local))return false;
+    if(!psx_presentation_pose_point(&camera.pose,calibrated,0,world))return false;
+    if(own || (b.kind==Skeletal && b.root_domain && b.lifetime && w.objects_bone)) {
+        if(!(state&16)) {
+            PsxPresentationPose bone;const bool ok=bone_world_pose(b,camera,inverse_view,lens,bone);
+            state|=16|(ok?32:0);if(ok)w.batch_bone_pose[index]=bone;
+            ++(ok?bone_pose_used:bone_pose_fail);
+        }
+        if(own) {if(!(state&32))return false;object.pose=w.batch_bone_pose[index];}
+        else if(state&32) {object.pose=w.batch_bone_pose[index];object.topology=~object.topology;}
+    }
+    if(!psx_presentation_pose_point(&object.pose,world,1,local))return false;
     vertex={};for(unsigned k=0;k<3;++k)vertex.position[k]=local[k];vertex.rgba=0xFFFFFFFFu;
     object.vertex_count=3;return true;
 }
 void fast_objects(FastFrame& w,const PsxPresentationCamera& camera,const double inverse[9]) {
-    if(w.objects_valid && same_camera(w.objects_camera,w.objects_inverse,camera,inverse))return;
+    const bool bone=interp_bone_pose.load(std::memory_order_relaxed);
+    if(w.objects_valid && w.objects_bone==bone && same_camera(w.objects_camera,w.objects_inverse,camera,inverse))return;
+    w.objects_bone=bone;
+    for(auto& state:w.batch_state)state&=uint8_t(~48u); // bone poses depend on the camera
     w.objects.resize(w.keys.size());
     for(size_t slot=0;slot<w.keys.size();++slot) {
         FastObject& out=w.objects[slot];
@@ -669,7 +802,7 @@ void fast_pair_build(FastPair& p,const Frame& old_frame,const Frame& new_frame) 
     fast_objects(nf,new_camera,new_inverse);
     // The older frame's objects were made when it was the newer frame; reuse them when its
     // camera is the same (it normally is), else compute only the slots this pair needs.
-    const bool old_cached=of.objects_valid && same_camera(of.objects_camera,of.objects_inverse,old_camera,old_inverse);
+    const bool old_cached=of.objects_valid && of.objects_bone==nf.objects_bone && same_camera(of.objects_camera,of.objects_inverse,old_camera,old_inverse);
     p.identity.assign(nf.keys.size(),0);
     uint32_t next=1;size_t j=0;
     for(size_t slot=0;slot<nf.keys.size();++slot) {
@@ -1005,6 +1138,7 @@ uint64_t interp_fast_total[3]{}; // compares, builds, reuses since boot (the win
 // Entry point used by every caller. The fast path serves only the live pair (the published frames),
 // read like prepare_display_sample reads them: on the GL owner, or by a debug command that holds
 // GL ownership and published_mutex. Debug commands on copied frames take the original path.
+void gadget_diag(const Frame& old_frame,const Frame& new_frame,const GeometrySamples& result,bool ok); // diag, end of file
 bool geometry_samples(const Frame& old_frame,const Frame& new_frame,double alpha,GeometrySamples& result) {
     report_split();
     const int mode=interp_fast_mode.load();
@@ -1031,6 +1165,7 @@ bool geometry_samples(const Frame& old_frame,const Frame& new_frame,double alpha
     }
     result=*fast; // shares the pair's vertex table (valid until the next sample of any pair)
     if(ok && (interp_reproject.load(std::memory_order_relaxed) || interp_billboard.load(std::memory_order_relaxed)))reproject_unknown(new_frame,fast_pair,result);
+    gadget_diag(old_frame,new_frame,result,ok);
     return ok;
 }
 extern "C" int psx_live_register(const char* key,int (*handler)(const char* value,char* msg,size_t msg_cap));
@@ -1531,3 +1666,214 @@ void bind_probe(const Frame& f) {
     std::fputs(" | nomatch_off",stderr);{unsigned k=0;for(const auto& e:offsets)if(k++<10)std::fprintf(stderr," %d,%d=%u",e.first.first,e.first.second,e.second);}
     std::fprintf(stderr," |%s\n",samples);std::fflush(stderr);
 }
+// diag (gadgets, session 20261206-s4; PSX_X_GADGET_DIAG=1, log only): how each polygon of an interpolated image is
+// drawn, and how far linear root-space blending moves skeletal vertices off their bone arc. Runs once per pair,
+// on the mid-frame sample (alpha 0.5) of the live path; changes no sampled value.
+//  [gadget-diag] t=..s (5 s window) tri interp/snap/native_src/native_unk/ui | skel paired, bone turn >30/60/90
+//    degrees, chord error (linear blend vs bone slerp, packet px) mean/max, >1px, >4px | bone pose used/fail
+//  {"cmd":"mod_cmd","name":"ape.gadget","args":"dump <path>"} -> the next mid-frame pair writes one JSON line per
+//    material group (op/texpage/clut: triangles per class, bbox) and one per skeletal object (descriptor/asset/
+//    owner: vertices, paired, max bone turn, chord error mean/max px, screen bbox) to <path>.
+std::atomic<bool> gadget_diag_on{false};
+std::mutex gadget_dump_mutex;char gadget_dump_path[512];
+std::atomic<uint64_t> gd_tri[5]{},gd_skel{0},gd_turn[3]{},gd_chord_n{0},gd_chord_sum{0},gd_chord_max{0},gd_chord1{0},gd_chord4{0},gd_pairs{0};
+void gd_slerp(const PsxPresentationPose& a,const PsxPresentationPose& b,double t,PsxPresentationPose& out) {
+    for(unsigned i=0;i<3;++i) {out.position[i]=a.position[i]*(1-t)+b.position[i]*t;out.scale[i]=a.scale[i]*(1-t)+b.scale[i]*t;}
+    double dot=0,sign=1,wa,wb,n=0;
+    for(unsigned i=0;i<4;++i)dot+=a.rotation[i]*b.rotation[i];
+    if(dot<0){sign=-1;dot=-dot;}
+    if(dot>1)dot=1;
+    if(dot>.9995){wa=1-t;wb=t;} else {const double angle=std::acos(dot),inv=1/std::sin(angle);wa=std::sin((1-t)*angle)*inv;wb=std::sin(t*angle)*inv;}
+    for(unsigned i=0;i<4;++i){out.rotation[i]=wa*a.rotation[i]+wb*sign*b.rotation[i];n+=out.rotation[i]*out.rotation[i];}
+    n=std::sqrt(n);for(unsigned i=0;i<4;++i)out.rotation[i]/=n;
+}
+// Relative rotation angle (radians) between the bone-in-root orientations of two frames.
+double gd_turn_angle(const PsxPresentationPose& r0,const PsxPresentationPose& b0,const PsxPresentationPose& r1,const PsxPresentationPose& b1) {
+    // q_rel = conj(r) * b for each frame; angle between the two q_rel.
+    const auto mul=[](const double* a,const double* b,double* o) {
+        o[0]=a[0]*b[0]-a[1]*b[1]-a[2]*b[2]-a[3]*b[3];o[1]=a[0]*b[1]+a[1]*b[0]+a[2]*b[3]-a[3]*b[2];
+        o[2]=a[0]*b[2]-a[1]*b[3]+a[2]*b[0]+a[3]*b[1];o[3]=a[0]*b[3]+a[1]*b[2]-a[2]*b[1]+a[3]*b[0];};
+    double c0[4]={r0.rotation[0],-r0.rotation[1],-r0.rotation[2],-r0.rotation[3]},c1[4]={r1.rotation[0],-r1.rotation[1],-r1.rotation[2],-r1.rotation[3]};
+    double q0[4],q1[4];mul(c0,b0.rotation,q0);mul(c1,b1.rotation,q1);
+    double dot=0;for(unsigned i=0;i<4;++i)dot+=q0[i]*q1[i];
+    return 2*std::acos(std::min(1.0,std::fabs(dot)));
+}
+void gadget_diag(const Frame& old_frame,const Frame& new_frame,const GeometrySamples& result,bool ok) {
+    if(!gadget_diag_on.load(std::memory_order_relaxed) || !ok || !(result.alpha>.4 && result.alpha<.6))return;
+    char path[512];{std::lock_guard<std::mutex> lock(gadget_dump_mutex);std::memcpy(path,gadget_dump_path,sizeof path);gadget_dump_path[0]=0;}
+    ++gd_pairs;
+    const Batch* a=camera_reference(old_frame),*b=camera_reference(new_frame);
+    VertexMap om,nm;if(a && b){om=vertex_map(old_frame,*a);nm=vertex_map(new_frame,*b);}
+    std::unordered_map<uint64_t,const Batch*> nsrc;for(const auto& batch:new_frame.batches)nsrc.emplace(batch.source,&batch);
+    // Why a sourced corner got no sample: 0 no batch in this frame, 1 subdivision (derived) failed, 2 skeletal not
+    // in the camera domain, 3 rigid not in the domain, 4 world/typed/terrain, 5 ambiguous key, 6 not admitted
+    // (camera/lens/projection differ or invalid presentation), 7 admitted but no object (pose/lens refused).
+    const auto why=[&](uint64_t token)->unsigned {
+        const auto f=nsrc.find(token&~uint64_t(3));if(f==nsrc.end())return 0;
+        const Batch& x=*f->second;
+        if(x.kind==Subdivision)return 1;
+        if((x.kind==Skeletal || x.kind==Rigid) && x.root_domain!=1)return x.kind==Skeletal?2:3;
+        const auto k=nm.find(vertex_key(x,unsigned(token&3)));
+        if(k==nm.end())return 6;
+        if(k->second.ambiguous)return 5;
+        return x.kind==Skeletal || x.kind==Rigid ? 7 : 4;
+    };
+    // 1. triangle classes, as build_geometry_draws decides them.
+    std::unordered_set<uint64_t> ambiguous_tokens;
+    struct NativeObj {unsigned n=0,op=0;int x0=1<<20,y0=1<<20,x1=-(1<<20),y1=-(1<<20);};
+    std::map<std::tuple<uint32_t,uint32_t,uint32_t,uint32_t>,NativeObj> native_objs;
+    struct Group {unsigned op=0,texpage=0,clut=0,cls[5]{},why[8]{};int x0=1<<20,y0=1<<20,x1=-(1<<20),y1=-(1<<20);};
+    std::map<std::tuple<unsigned,unsigned,unsigned>,Group> groups;
+    for(const Packet& p:new_frame.packets) {
+        const uint32_t* w=new_frame.commands.data()+p.first;const unsigned op=w[0]>>24;
+        if((op&0xE0u)!=0x20u)continue;
+        const bool texture=(op&4)!=0,shaded=(op&16)!=0;
+        const unsigned n=(op&8)?4:3,stride=1+unsigned(texture)+unsigned(shaded);
+        if(p.words!=n*stride+unsigned(!shaded))continue;
+        const unsigned idx[2][3]={{0,1,2},{1,2,3}};
+        bool src=false;for(unsigned j=0;j<n;++j)if(p.source[j] && !(p.source[j]&ReprojectToken))src=true;
+        Group* g=nullptr;
+        if(path[0]) {
+            const unsigned texpage=texture?(w[2+stride]>>16)&0xFFFFu:0,clut=texture?w[2]>>16:0;
+            g=&groups[std::make_tuple(op&~3u,texpage,clut)];g->op=op&~3u;g->texpage=texpage;g->clut=clut;
+            for(unsigned j=0;j<n;++j) {const uint32_t xy=w[1+j*stride];const int x=(int32_t(xy&2047)^1024)-1024,y=(int32_t((xy>>16)&2047)^1024)-1024;
+                g->x0=std::min(g->x0,x);g->y0=std::min(g->y0,y);g->x1=std::max(g->x1,x);g->y1=std::max(g->y1,y);}
+        }
+        for(unsigned t=0;t<(n==4?2u:1u);++t) {
+            unsigned cls;
+            if(p.ui)cls=4;
+            else {
+                bool all=true,interp=true;
+                unsigned reason=0;
+                for(unsigned k=0;k<3 && all;++k) {const uint64_t tok=p.source[idx[t][k]];const auto f=result.vertices.find(tok);
+                    if(f==result.vertices.end()){all=false;if(tok){reason=why(tok);
+                        if(path[0]){const auto nb=nsrc.find(tok&~uint64_t(3));if(nb!=nsrc.end()){const Batch& x=*nb->second;
+                            auto& r=native_objs[std::make_tuple(x.kind,x.descriptor,x.asset,x.root_domain)];++r.n;
+                            for(unsigned q=0;q<n;++q){const uint32_t xy=w[1+q*stride];const int px=(int32_t(xy&2047)^1024)-1024,py=(int32_t((xy>>16)&2047)^1024)-1024;
+                                r.x0=std::min(r.x0,px);r.y0=std::min(r.y0,py);r.x1=std::max(r.x1,px);r.y1=std::max(r.y1,py);}
+                            r.op=op&~3u;}}}}else if(!f->second.interpolated)interp=false;}
+                cls=all?(interp?0:1):(src?2:3);
+                if(cls==2 && g)++g->why[reason];
+                if(cls==2 && path[0] && reason==5)for(unsigned k=0;k<3;++k) {
+                    const uint64_t tok=p.source[idx[t][k]];const auto f=nsrc.find(tok&~uint64_t(3));
+                    if(f!=nsrc.end() && !result.vertices.count(tok))ambiguous_tokens.insert(tok);
+                }
+            }
+            ++gd_tri[cls];if(g)++g->cls[cls];
+        }
+    }
+    // 2. skeletal vertices: bone turn between the updates and the chord error of the linear root-space blend.
+    struct Obj {uint32_t descriptor=0,asset=0,owner=0,n=0,paired=0,over1=0;double turn=0,sum=0,max=0;int x0=1<<20,y0=1<<20,x1=-(1<<20),y1=-(1<<20);};
+    std::map<std::tuple<uint32_t,uint32_t>,Obj> objs;
+    PsxPresentationCamera oc{},nc{};double oi[9]={1,0,0,0,1,0,0,0,1},ni[9]={1,0,0,0,1,0,0,0,1};
+    if(a && b && frame_camera(*a,oc) && frame_camera(*b,nc)) {
+        if(oc.flags!=nc.flags){oc={};nc={};frame_camera(*a,oc,true);frame_camera(*b,nc,true);}
+        if((oc.flags && !inverse_linear(oc.view_linear,oi)) || (nc.flags && !inverse_linear(nc.view_linear,ni)))return;
+        PsxPresentationPose cam;gd_slerp(oc.pose,nc.pose,.5,cam);
+        for(const auto& e:nm) {
+            const Batch& nb=*e.second.batch;
+            if(nb.kind!=Skeletal || nb.root_domain!=1 || e.second.ambiguous)continue;
+            Obj& o=objs[std::make_tuple(nb.descriptor&0x1FFFFFFFu,nb.asset)];o.descriptor=nb.descriptor;o.asset=nb.asset;o.owner=nb.owner;++o.n;++gd_skel;
+            {const uint32_t xy=nb.native_xy[e.second.corner];const int x=int16_t(xy),y=int16_t(xy>>16);
+                o.x0=std::min(o.x0,x);o.y0=std::min(o.y0,y);o.x1=std::max(o.x1,x);o.y1=std::max(o.y1,y);}
+            const auto f=om.find(e.first);
+            if(f==om.end() || f->second.ambiguous)continue;
+            const Batch& ob=*f->second.batch;
+            double ol[3],nl[3];
+            if(!camera_lens(ob,ol) || !camera_lens(nb,nl))continue;
+            const unsigned oc_=f->second.corner,nc_=e.second.corner;
+            const double oin[3]={double(int16_t(ob.input[oc_*2])),double(int16_t(ob.input[oc_*2]>>16)),double(int16_t(ob.input[oc_*2+1]))};
+            const double nin[3]={double(int16_t(nb.input[nc_*2])),double(int16_t(nb.input[nc_*2]>>16)),double(int16_t(nb.input[nc_*2+1]))};
+            double w0[3],w1[3];PsxPresentationPose r0,r1,b0,b1;
+            if(!batch_world_point(ob,oc,oi,ol,oin,w0) || !batch_world_point(nb,nc,ni,nl,nin,w1) ||
+                !matrix_pose(ob.world_root,false,r0) || !matrix_pose(nb.world_root,false,r1) ||
+                !bone_world_pose(ob,oc,oi,ol,b0) || !bone_world_pose(nb,nc,ni,nl,b1))continue;
+            ++o.paired;
+            const double turn=gd_turn_angle(r0,b0,r1,b1)*57.29578;o.turn=std::max(o.turn,turn);
+            if(turn>30)++gd_turn[0];if(turn>60)++gd_turn[1];if(turn>90)++gd_turn[2];
+            const auto mid=[&](const PsxPresentationPose& p0,const PsxPresentationPose& p1,double out[3]) {
+                double l0[3],l1[3],l[3];PsxPresentationPose p;
+                psx_presentation_pose_point(&p0,w0,1,l0);psx_presentation_pose_point(&p1,w1,1,l1);
+                for(unsigned k=0;k<3;++k)l[k]=(l0[k]+l1[k])*.5;
+                gd_slerp(p0,p1,.5,p);psx_presentation_pose_point(&p,l,0,out);
+            };
+            double lin[3],bone[3],vl[3],vb[3];mid(r0,r1,lin);mid(b0,b1,bone);
+            psx_presentation_pose_point(&cam,lin,1,vl);psx_presentation_pose_point(&cam,bone,1,vb);
+            if(!(vl[2]>1) || !(vb[2]>1))continue;
+            const double px=std::hypot(nc.focal_x*(vl[0]/vl[2]-vb[0]/vb[2]),nc.focal_y*(vl[1]/vl[2]-vb[1]/vb[2]));
+            o.sum+=px;o.max=std::max(o.max,px);if(px>1)++o.over1;
+            ++gd_chord_n;gd_chord_sum+=uint64_t(px*1000);if(px>1)++gd_chord1;if(px>4)++gd_chord4;
+            for(uint64_t m=gd_chord_max.load();uint64_t(px*1000)>m && !gd_chord_max.compare_exchange_weak(m,uint64_t(px*1000)););
+        }
+    }
+    if(path[0])
+        if(FILE* out=std::fopen(path,"wb")) {
+            std::fprintf(out,"{\"serial\":%llu,\"phase\":%u,\"bone_pose\":%d}\n",(unsigned long long)new_frame.serial,new_frame.phase,int(interp_bone_pose.load()));
+            for(const auto& e:groups) {const Group& g=e.second;
+                std::fprintf(out,"{\"op\":\"%02X\",\"texpage\":\"%04X\",\"clut\":\"%04X\",\"interp\":%u,\"snap\":%u,\"native_src\":%u,\"native_unk\":%u,\"ui\":%u,\"why\":[%u,%u,%u,%u,%u,%u,%u,%u],\"bbox\":[%d,%d,%d,%d]}\n",
+                    g.op,g.texpage,g.clut,g.cls[0],g.cls[1],g.cls[2],g.cls[3],g.cls[4],g.why[0],g.why[1],g.why[2],g.why[3],g.why[4],g.why[5],g.why[6],g.why[7],g.x0,g.y0,g.x1,g.y1);}
+            // Ambiguous vertex keys: every batch of the frame with that key, and what differs from the first.
+            std::map<VertexKey,std::vector<std::pair<const Batch*,unsigned>>> byKey;
+            for(const auto& x:new_frame.batches)if(!(x.kind==Subdivision || ((x.kind==Skeletal || x.kind==Rigid) && x.root_domain!=1)))
+                for(unsigned i=0;i<x.vertex_count;++i)if(x.presentation_valid&(1u<<i))byKey[vertex_key(x,i)].push_back({&x,i});
+            std::unordered_set<uint64_t> drawn;for(const Packet& p:new_frame.packets)for(uint64_t t:p.source)if(t)drawn.insert(t);
+            struct AmbRow {unsigned v[10]{};double dt=0;unsigned& operator[](unsigned i){return v[i];}};
+            std::map<std::tuple<uint32_t,uint32_t,uint32_t,uint32_t>,AmbRow> amb; // kind,descriptor,asset,owner -> keys, batches, differ matrix/root/input, lifetime0
+            for(uint64_t tok:ambiguous_tokens) {
+                const Batch& x=*nsrc.at(tok&~uint64_t(3));const auto& list=byKey[vertex_key(x,unsigned(tok&3))];
+                auto& r=amb[std::make_tuple(x.kind,x.descriptor,x.asset,x.owner)];++r[0];r[1]+=unsigned(list.size());
+                for(const auto& e:list) {const Batch& y=*e.first;
+                    if(std::memcmp(x.matrix,y.matrix,sizeof x.matrix))++r[2];
+                    if(std::memcmp(x.world_root,y.world_root,sizeof x.world_root))++r[3];
+                    if(x.input[(tok&3)*2]!=y.input[e.second*2] || x.input[(tok&3)*2+1]!=y.input[e.second*2+1])++r[4];
+                    if(!y.lifetime)++r[5];}
+                unsigned refs=0,which=0;for(unsigned i=0;i<list.size();++i)if(drawn.count(list[i].first->source+list[i].second)){++refs;which|=1u<<std::min(i,3u);}
+                ++r[6+std::min(refs,2u)];if(which==1)++r[9];
+                if(list.size()>=2) {double d=0;for(unsigned i=5;i<8;++i){const double q=double(int32_t(list[1].first->matrix[i]))-int32_t(list[0].first->matrix[i]);d+=q*q;}r.dt+=std::sqrt(d);}
+            }
+            for(const auto& e:amb)std::fprintf(out,"{\"ambiguous\":\"kind%u %08X/%08X owner %08X\",\"keys\":%u,\"batches\":%u,\"differ_matrix\":%u,\"differ_root\":%u,\"differ_input\":%u,\"lifetime0\":%u,\"drawn0\":%u,\"drawn1\":%u,\"drawn2\":%u,\"first_only\":%u,\"mean_dt\":%.1f}\n",
+                std::get<0>(e.first),std::get<1>(e.first),std::get<2>(e.first),std::get<3>(e.first),e.second.v[0],e.second.v[1],e.second.v[2],e.second.v[3],e.second.v[4],e.second.v[5],e.second.v[6],e.second.v[7],e.second.v[8],e.second.v[9],e.second.v[0]?e.second.dt/e.second.v[0]:0.0);
+            for(const auto& e:native_objs)std::fprintf(out,"{\"native_obj\":\"kind%u %08X/%08X rd%u\",\"tris\":%u,\"op\":\"%02X\",\"bbox\":[%d,%d,%d,%d]}\n",
+                std::get<0>(e.first),std::get<1>(e.first),std::get<2>(e.first),std::get<3>(e.first),e.second.n,e.second.op,e.second.x0,e.second.y0,e.second.x1,e.second.y1);
+            for(const auto& e:objs) {const Obj& o=e.second;
+                std::fprintf(out,"{\"obj\":\"%08X/%08X\",\"owner\":\"%08X\",\"verts\":%u,\"paired\":%u,\"turn_max\":%.1f,\"chord_mean\":%.2f,\"chord_max\":%.2f,\"chord_over1\":%u,\"bbox\":[%d,%d,%d,%d]}\n",
+                    o.descriptor,o.asset,o.owner,o.n,o.paired,o.turn,o.paired?o.sum/o.paired:0.0,o.max,o.over1,o.x0,o.y0,o.x1,o.y1);}
+            std::fclose(out);
+        }
+    static uint64_t win_ms=0;const uint64_t now_ms=SDL_GetTicks();
+    if(!win_ms)win_ms=now_ms;
+    if(now_ms-win_ms>=5000) {
+        const uint64_t cn=gd_chord_n.exchange(0),cs=gd_chord_sum.exchange(0);
+        std::fprintf(stderr,"[gadget-diag] t=%.1fs pairs=%llu tri interp=%llu snap=%llu native_src=%llu native_unk=%llu ui=%llu | skel=%llu turn>30=%llu >60=%llu >90=%llu | chord n=%llu mean=%.2f max=%.2f >1px=%llu >4px=%llu | bone_pose=%d used=%llu fail=%llu%c",
+            now_ms/1000.0,(unsigned long long)gd_pairs.exchange(0),(unsigned long long)gd_tri[0].exchange(0),(unsigned long long)gd_tri[1].exchange(0),(unsigned long long)gd_tri[2].exchange(0),
+            (unsigned long long)gd_tri[3].exchange(0),(unsigned long long)gd_tri[4].exchange(0),(unsigned long long)gd_skel.exchange(0),(unsigned long long)gd_turn[0].exchange(0),
+            (unsigned long long)gd_turn[1].exchange(0),(unsigned long long)gd_turn[2].exchange(0),(unsigned long long)cn,cn?cs/1000.0/cn:0.0,gd_chord_max.exchange(0)/1000.0,
+            (unsigned long long)gd_chord1.exchange(0),(unsigned long long)gd_chord4.exchange(0),int(interp_bone_pose.load()),
+            (unsigned long long)bone_pose_used.exchange(0),(unsigned long long)bone_pose_fail.exchange(0),10);
+        std::fflush(stderr);win_ms=now_ms;
+    }
+}
+int gadget_command(const char* args,char* reply,int cap) {
+    if(!args || std::strncmp(args,"dump ",5)) {std::snprintf(reply,size_t(cap),"{\"error\":\"usage: dump <path>\"}");return 0;}
+    {std::lock_guard<std::mutex> lock(gadget_dump_mutex);std::snprintf(gadget_dump_path,sizeof gadget_dump_path,"%s",args+5);}
+    std::snprintf(reply,size_t(cap),"{\"queued\":true}");return 1;
+}
+int interp_bone_pose_live(const char* v,char* m,size_t c) {return interp_flag_live(interp_bone_pose,"bone-pose sampling of skeletal vertices",v,m,c);}
+int interp_own_pose_live(const char* v,char* m,size_t c) {return interp_flag_live(interp_own_pose,"own-matrix pose for skeletal/rigid projections outside the camera composition",v,m,c);}
+int interp_drawn_key_live(const char* v,char* m,size_t c) {return interp_flag_live(interp_drawn_key,"drawn projection wins a vertex-key conflict",v,m,c);}
+struct GadgetInit {GadgetInit() {
+    const char* b=std::getenv("PSX_X_INTERP_BONE_POSE");interp_bone_pose=b && *b && std::strcmp(b,"0")!=0;
+    std::fprintf(stderr,"[interp] PSX_X_INTERP_BONE_POSE %s (skeletal vertices follow their bone's rotation between updates; live key PSX_X_INTERP_BONE_POSE=0|1)%c",interp_bone_pose.load()?"ON":"OFF",10);
+    std::fflush(stderr);
+    psx_live_register("PSX_X_INTERP_BONE_POSE",interp_bone_pose_live);
+    const char* k=std::getenv("PSX_X_INTERP_DRAWN_KEY");interp_drawn_key=k && *k && std::strcmp(k,"0")!=0;
+    std::fprintf(stderr,"[interp] PSX_X_INTERP_DRAWN_KEY %s (a vertex projected twice in one submission is sampled from the projection the display list draws; live key PSX_X_INTERP_DRAWN_KEY=0|1)%c",interp_drawn_key.load()?"ON":"OFF",10);
+    std::fflush(stderr);
+    psx_live_register("PSX_X_INTERP_DRAWN_KEY",interp_drawn_key_live);
+    const char* o=std::getenv("PSX_X_INTERP_OWN_POSE");interp_own_pose=o && *o && std::strcmp(o,"0")!=0;
+    std::fprintf(stderr,"[interp] PSX_X_INTERP_OWN_POSE %s (skeletal/rigid models outside the camera composition, e.g. the held gadget, sampled from their own matrix; live key PSX_X_INTERP_OWN_POSE=0|1)%c",interp_own_pose.load()?"ON":"OFF",10);
+    std::fflush(stderr);
+    psx_live_register("PSX_X_INTERP_OWN_POSE",interp_own_pose_live);
+    const char* d=std::getenv("PSX_X_GADGET_DIAG");gadget_diag_on=d && *d=='1';
+    if(gadget_diag_on.load())psx_mod_register_command("ape.gadget",gadget_command);
+}} gadget_init;
