@@ -716,6 +716,7 @@ void capture_ui(Frame& frame) {
     }
 }
 void bind_probe(const Frame& f); // ape_presentation_sample.inc (diag)
+void append_overlay_packets(Frame& frame); // ape_presentation_sample.inc (PSX_X_INTERP_OVERLAY_PRIMS)
 void finish(CPUState* cpu, uint32_t) {
     if (!open) return;
     observed_cpu=cpu;
@@ -735,6 +736,7 @@ void finish(CPUState* cpu, uint32_t) {
     water_addr_prev.swap(water_addr);water_addr.clear();
     water_entries_prev.swap(water_entries);water_entries.clear();
     if(gpu_capture)capture_ui(*writing);
+    append_overlay_packets(*writing);
     {
         // Submission rate per ~5 s window (each one queues a full-VRAM snapshot).
         static uint64_t win=0,subs=0,drops_at=0;const uint64_t now=SDL_GetTicks();
@@ -1794,6 +1796,11 @@ static const PSXModNativeInstructionAdapter CaptureAdapters[] = {
     {0x8001EC04u,0x86220000u,subdivided},
     {0x8001ED20u,0x86220008u,subdivided},
     {0x8001E828u,0x27BDFFC0u,subdivided},
+    // playtest round 2 (ape_presentation_sample.inc; inert unless PSX_X_INTERP_BILLBOARD).
+    {0x8006FBD8u,0xEA4E0000u,ring_vertex_projected},
+    {0x8006FBFCu,0xEA4E0000u,ring_vertex_projected},
+    {0x8006FDACu,0x24A50028u,ring_packet_emitted},
+    {0x80069B6Cu,0x8E220004u,billboard_emitted},
 
 };
 extern "C" int psx_game_text_native_ok(uint32_t);

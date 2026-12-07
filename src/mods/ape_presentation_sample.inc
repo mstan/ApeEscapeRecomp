@@ -595,6 +595,8 @@ struct FastPair {
     uint64_t old_serial=0,new_serial=0,old_epoch=0,new_epoch=0;size_t old_batches=0,new_batches=0;
     const char* error=nullptr; // build failure, reported for every alpha of the pair
     bool have_linear=false;int16_t camera_linear[9]{},old_camera_linear[9]{},lens_linear[9]{};
+    // PSX_X_INTERP_REPROJECT: the newer frame's camera of a successfully built pair.
+    bool reproject_ok=false;PsxPresentationCamera new_camera{};double new_inverse[9]{};
     FastScene old_scene,new_scene;
     const Batch* b=nullptr;FastFrame* frame=nullptr;
     uint32_t objects=0;
@@ -613,7 +615,7 @@ bool fast_pair_matches(const FastPair& p,const Frame& o,const Frame& n) {
 void fast_pair_build(FastPair& p,const Frame& old_frame,const Frame& new_frame) {
     p.valid=true;p.old_frame=&old_frame;p.new_frame=&new_frame;p.old_serial=old_frame.serial;p.new_serial=new_frame.serial;
     p.old_epoch=old_frame.epoch;p.new_epoch=new_frame.epoch;p.old_batches=old_frame.batches.size();p.new_batches=new_frame.batches.size();
-    p.error=nullptr;p.have_linear=false;p.b=nullptr;p.frame=nullptr;p.objects=0;p.identity.clear();
+    p.error=nullptr;p.have_linear=false;p.reproject_ok=false;p.b=nullptr;p.frame=nullptr;p.objects=0;p.identity.clear();
     p.result.vertices.map->clear();p.result.camera={};p.mapped=false;p.targets.clear();p.derived.clear();
     ++interp_fast_builds;
     SplitClock split;
@@ -693,6 +695,7 @@ void fast_pair_build(FastPair& p,const Frame& old_frame,const Frame& new_frame) 
     }
     if(next==1 || !psx_presentation_scene_seal(old_scene) || !psx_presentation_scene_seal(new_scene))return fail("no qualified sealed objects");
     p.objects=next-1;p.b=b;p.frame=&nf;
+    p.reproject_ok=true;p.new_camera=new_camera;std::memcpy(p.new_inverse,new_inverse,sizeof p.new_inverse);
     split.lap(S_SCENE);
 }
 // sample_derived() with the frame's sorted source table instead of an unordered_map.
@@ -818,6 +821,186 @@ void report_split() {
         (unsigned long long)interp_fast_mismatches.load());
     std::fflush(stderr);
 }
+// PSX_X_INTERP_REPROJECT (OFF by default; live key PSX_X_INTERP_REPROJECT=0|1). Polygons whose corners carry no
+// source token (effects: water ripples/splashes/bubbles, dust, sparks, the swim wake...) are otherwise drawn at the
+// newer frame's native screen position in an interpolated image, so they move with the camera at 30 Hz while the
+// world around them moves at 60 Hz (they judder against it whenever the camera turns or follows). With the switch
+// ON, such a polygon is re-projected through the camera change instead: each native corner (packet XY + PGXP
+// fraction, PGXP depth) is lifted into the newer frame's view, then to world, then into the interpolated camera.
+// Only the camera motion is interpolated; the effect's own motion stays at the game's 30 Hz. At alpha 1 the result
+// is the native position again (round trip). Skipped (left native, as before): HUD packets, partly-sourced
+// polygons, any corner without PGXP depth (2D/screen-space prims have none), and pairs without a built camera.
+// Corners get synthetic tokens (bit 63 set, never produced by capture) that only this pair's sample table maps.
+std::atomic<bool> interp_reproject{false};
+std::atomic<uint64_t> reproject_packets{0},reproject_no_depth{0},reproject_fail{0};
+// Shift (native -> re-projected screen position, packet pixels) at mid-frame samples: the judder this removes.
+std::atomic<uint64_t> reproject_mid_packets{0},reproject_shift_sum_mpx{0},reproject_shift_max_mpx{0},reproject_shift_over1{0};
+constexpr uint64_t ReprojectToken=uint64_t(1)<<63;
+constexpr double ReprojectMaxShift=48; // packet pixels (384-wide space); larger = refuse, keep native
+std::atomic<uint64_t> reproject_guarded{0};
+// Native corner (packet-space screen x/y, view depth z) -> view position in camera `to`, via world.
+bool reproject_point(const PsxPresentationCamera& from,const double from_inverse[9],const PsxPresentationCamera& to,
+    double x,double y,double z,double out[3]) {
+    if(!(z>0) || !from.focal_x || !from.focal_y)return false;
+    const double view[3]={(x-from.center_x)*z/from.focal_x,(y-from.center_y)*z/from.focal_y,z};
+    double calibrated[3]={view[0],view[1],view[2]};
+    if(from.flags&PSX_PRESENTATION_CAMERA_VIEW_LINEAR)
+        for(unsigned row=0;row<3;++row) {calibrated[row]=0;for(unsigned col=0;col<3;++col)calibrated[row]+=from_inverse[row*3+col]*view[col];}
+    double world[3];
+    return psx_presentation_pose_point(&from.pose,calibrated,0,world) && psx_presentation_pose_point(&to.pose,world,1,out) &&
+        std::isfinite(out[0]) && std::isfinite(out[1]) && std::isfinite(out[2]);
+}
+std::atomic<bool> interp_overlay_prims{false}; // PSX_X_INTERP_OVERLAY_PRIMS, see append_overlay_packets
+std::atomic<bool> interp_polylines{false}; // PSX_X_INTERP_POLYLINES, see append_interp_line
+std::atomic<uint64_t> polyline_drawn{0};
+// PSX_X_INTERP_BILLBOARD (OFF by default; live key PSX_X_INTERP_BILLBOARD=0|1). Water effect quads whose corners
+// are copied into the packet through plain LW/SW (no PGXP word lineage, so neither a source token nor a depth):
+//  - ripple rings, routine 0x8006FA10: per ring step two RTPS (inner/outer radius of the ring in the effect's own
+//    matrix composed with the camera), stored by SWC2 into scratch 0x1F800084 + 4k; each quad = steps i, i+1.
+//    Hooks 0x8006FBD8/0x8006FBFC (the two SWC2) record each slot's SXY word and its projected depth (SZ3);
+//    hook 0x8006FDAC (packet complete) maps the four packet corners to their slots (word-checked);
+//  - screen-space sprites, routine 0x80069920 (one RTPS of the centre, corners = centre +- size/depth):
+//    hook 0x80069B6C records the centre depth (SZ3, checked against the routine's copy at 0x1F800004) for all 4.
+// In interpolated images each recorded packet's corners are re-projected through the camera change at their
+// depth (PSX_X_INTERP_REPROJECT math), so the rings move with the world at 60 Hz. Their own animation stays 30 Hz.
+std::atomic<bool> interp_billboard{false};
+struct BillboardRecord {uint32_t first,words[4];double depth[4];};
+struct BillboardFrame {uint64_t serial=0;std::vector<BillboardRecord> records;};
+std::mutex billboard_mutex;
+BillboardFrame billboard_frames[4];
+std::atomic<uint64_t> bb_recorded{0},bb_rejected{0},bb_used{0},bb_missing{0};
+std::atomic<uint64_t> ring_vertices{0},ring_packets{0},ring_rejected{0};
+struct RingSlot {uint32_t word=0,depth=0;};
+RingSlot ring_slots[64];
+void billboard_record(uint32_t packet,const double depth[4]) {
+    BillboardRecord r{};r.first=(packet+4)&0xFFFFFFu;
+    for(unsigned i=0;i<4;++i) {r.words[i]=psx_mod_read_word(packet+8+8*i);r.depth[i]=depth[i];}
+    std::lock_guard<std::mutex> lock(billboard_mutex);
+    BillboardFrame& f=billboard_frames[writing->serial&3];
+    if(f.serial!=writing->serial){f.serial=writing->serial;f.records.clear();}
+    if(f.records.size()<2048){f.records.push_back(r);++bb_recorded;}
+}
+void billboard_emitted(CPUState* cpu,uint32_t) {
+    if(!open || !writing || !interp_billboard.load(std::memory_order_relaxed))return;
+    const uint32_t packet=cpu->gpr[11],sz=cpu->gte_data[19]&0xFFFFu;
+    if(!ram(packet,40,4) || !sz || psx_mod_read_word(0x1F800004u)!=(sz>>2)){++bb_rejected;return;}
+    const double depth[4]={double(sz),double(sz),double(sz),double(sz)};
+    billboard_record(packet,depth);
+}
+void ring_vertex_projected(CPUState* cpu,uint32_t) {
+    if(!open || !interp_billboard.load(std::memory_order_relaxed))return;
+    const uint32_t slot=(cpu->gpr[18]-0x1F800084u)/4;
+    if(cpu->gpr[18]<0x1F800084u || slot>=64){++ring_rejected;return;}
+    ring_slots[slot].word=cpu->gte_data[14];ring_slots[slot].depth=cpu->gte_data[19]&0xFFFFu;++ring_vertices;
+}
+void ring_packet_emitted(CPUState* cpu,uint32_t) {
+    if(!open || !writing || !interp_billboard.load(std::memory_order_relaxed))return;
+    const uint32_t packet=cpu->gpr[5]-0x24u;
+    // Corner sources as the routine reads them: t6, a3-4, a3-8, a3 (scratch slot addresses).
+    const uint32_t from[4]={cpu->gpr[14],cpu->gpr[7]-4,cpu->gpr[7]-8,cpu->gpr[7]};
+    if(!ram(packet,40,4)){++ring_rejected;return;}
+    double depth[4];
+    for(unsigned i=0;i<4;++i) {
+        const uint32_t slot=(from[i]-0x1F800084u)/4;
+        if(from[i]<0x1F800084u || slot>=64 || !ring_slots[slot].depth ||
+                ring_slots[slot].word!=psx_mod_read_word(packet+8+8*i)){++ring_rejected;return;}
+        depth[i]=double(ring_slots[slot].depth);
+    }
+    billboard_record(packet,depth);++ring_packets;
+}
+// Per-corner depths of a recorded packet of frame `f`; false when none.
+bool billboard_depth(const Frame& f,const Packet& packet,double depth[4]) {
+    // The list drawn at a frame's DrawOTag was mostly built during the previous frame (double-buffered OT):
+    // look in both, newest first; address + all four corner words must match.
+    std::lock_guard<std::mutex> lock(billboard_mutex);
+    const uint32_t* w=f.commands.data()+packet.first;
+    if(packet.words!=9)return false;
+    for(uint64_t serial:{f.serial,f.serial-1}) {
+        const BillboardFrame& b=billboard_frames[serial&3];
+        if(b.serial!=serial)continue;
+        for(const auto& r:b.records)
+            if(r.first==(packet.address&0xFFFFFFu) && w[1]==r.words[0] && w[3]==r.words[1] &&
+                    w[5]==r.words[2] && w[7]==r.words[3]) {for(unsigned i=0;i<4;++i)depth[i]=r.depth[i];return true;}
+    }
+    return false;
+}
+void reproject_unknown(const Frame& f,const FastPair& p,GeometrySamples& result) {
+    if(!p.reproject_ok)return;
+    uint64_t done=0,no_depth=0,failed=0,guarded=0;
+    const bool mid=result.alpha>.4 && result.alpha<.6;uint64_t mid_packets=0,shift_sum=0,shift_max=0,over1=0;
+    for(size_t k=0;k<f.packets.size();++k) {
+        Packet& packet=const_cast<Packet&>(f.packets[k]); // only source[] is written, with tokens no capture makes
+        if(packet.ui)continue;
+        const uint32_t* w=f.commands.data()+packet.first;const unsigned op=w[0]>>24;
+        if((op&0xE0u)!=0x20u)continue;
+        const bool texture=(op&4)!=0,shaded=(op&16)!=0;
+        const unsigned n=(op&8)?4:3,stride=1+unsigned(texture)+unsigned(shaded);
+        if(packet.words!=n*stride+unsigned(!shaded))continue;
+        bool unknown=true;
+        for(unsigned j=0;j<n;++j)if(packet.source[j] && !(packet.source[j]&ReprojectToken))unknown=false;
+        if(!unknown)continue;
+        const bool all_depth=[&]{for(unsigned j=0;j<n;++j)if(!(packet.q[j]>0))return false;return true;}();
+        bool billboard=false;double billboard_z[4]{};
+        if(interp_billboard.load(std::memory_order_relaxed) && n==4 && texture && !shaded) {
+            billboard=billboard_depth(f,packet,billboard_z);
+            if(billboard)++bb_used;else if(!all_depth)++bb_missing;
+        }
+        if(!billboard && !interp_reproject.load(std::memory_order_relaxed))continue;
+        PsxPresentationSample corner[4]{};bool ok=true;double shift=0;
+        for(unsigned j=0;j<n && ok;++j) {
+            if(!billboard && !(packet.q[j]>0)) {++no_depth;ok=false;break;}
+            const uint32_t xy=w[1+j*stride];
+            const double x=((int32_t(xy&2047)^1024)-1024)+packet.fraction_x[j];
+            const double y=((int32_t((xy>>16)&2047)^1024)-1024)+packet.fraction_y[j];
+            if(!reproject_point(p.new_camera,p.new_inverse,result.camera,x,y,billboard?billboard_z[j]:1.0/packet.q[j],corner[j].view)) {++failed;ok=false;break;}
+            corner[j].interpolated=1;
+            // Guard: a corner near/behind the camera plane or moved further than any half-frame camera step
+            // plausibly moves a world point (depth error, clamped GTE depth) keeps the whole polygon native.
+            const auto& c=result.camera;double v[3]={corner[j].view[0],corner[j].view[1],corner[j].view[2]};
+            if(c.flags&PSX_PRESENTATION_CAMERA_VIEW_LINEAR)
+                for(unsigned r=0;r<3;++r){v[r]=0;for(unsigned q=0;q<3;++q)v[r]+=c.view_linear[r*3+q]*corner[j].view[q];}
+            const double moved=v[2]>0?std::hypot(c.center_x+c.focal_x*v[0]/v[2]-x,c.center_y+c.focal_y*v[1]/v[2]-y):1e9;
+            if(!(v[2]>=std::max(1.0,c.near_z)) || !(moved<=ReprojectMaxShift)) {++guarded;ok=false;break;}
+            shift=std::max(shift,moved);
+        }
+        if(!ok)continue;
+        if(mid) {const uint64_t m=uint64_t(std::min(shift,1e6)*1000);++mid_packets;shift_sum+=m;shift_max=std::max(shift_max,m);if(shift>1)++over1;}
+        for(unsigned j=0;j<n;++j) {
+            const uint64_t token=ReprojectToken|(uint64_t(k)<<2)|j;
+            packet.source[j]=token;(*result.vertices.map)[token]=corner[j];
+        }
+        ++done;
+    }
+    reproject_packets+=done;reproject_no_depth+=no_depth;reproject_fail+=failed;reproject_guarded+=guarded;
+    reproject_mid_packets+=mid_packets;reproject_shift_sum_mpx+=shift_sum;reproject_shift_over1+=over1;
+    for(uint64_t m=reproject_shift_max_mpx.load();shift_max>m && !reproject_shift_max_mpx.compare_exchange_weak(m,shift_max););
+    static uint64_t win_ms=0;const uint64_t now_ms=SDL_GetTicks();
+    if(!win_ms)win_ms=now_ms;
+    if(now_ms-win_ms>=5000) {
+        const uint64_t mp=reproject_mid_packets.exchange(0),sum=reproject_shift_sum_mpx.exchange(0);
+        std::fprintf(stderr,"[interp-reproject] t=%.1fs packets=%llu no_depth=%llu failed=%llu guarded=%llu (5 s window, all alphas) | mid-frame shift px: packets=%llu mean=%.2f max=%.2f >1px=%llu%c",now_ms/1000.0,
+            (unsigned long long)reproject_packets.exchange(0),(unsigned long long)reproject_no_depth.exchange(0),
+            (unsigned long long)reproject_fail.exchange(0),(unsigned long long)reproject_guarded.exchange(0),(unsigned long long)mp,mp?sum/1000.0/mp:0.0,
+            reproject_shift_max_mpx.exchange(0)/1000.0,(unsigned long long)reproject_shift_over1.exchange(0),10);
+        if(interp_billboard.load())
+            std::fprintf(stderr,"[interp-tags] t=%.1fs billboard recorded=%llu rejected=%llu used=%llu missing=%llu | ring vertices=%llu packets=%llu rejected=%llu%c",now_ms/1000.0,
+                (unsigned long long)bb_recorded.exchange(0),(unsigned long long)bb_rejected.exchange(0),(unsigned long long)bb_used.exchange(0),(unsigned long long)bb_missing.exchange(0),
+                (unsigned long long)ring_vertices.exchange(0),(unsigned long long)ring_packets.exchange(0),(unsigned long long)ring_rejected.exchange(0),10);
+        std::fflush(stderr);win_ms=now_ms;
+    }
+}
+// PSX_X_INTERP_OVERLAY_NATIVE (OFF by default; live key PSX_X_INTERP_OVERLAY_NATIVE=0|1). A mod overlay drawn with
+// direct GP0 writes at vblank (the Quick Gadget Select row, ape_quick_gadget_select_plugin.c) is not part of the
+// game's display list, so the interpolated image has no row: with 60 FPS on it showed in every other presented
+// frame (30 Hz flicker). With the switch ON, while such an overlay is on screen the pair is refused ("mod overlay
+// drawn outside the display list") and the native frame is shown: the row is steady, the scene runs at 30 FPS
+// only while the row is open. The plugin publishes its state through ape_interp_overlay_active (null when the
+// plugin is not linked, e.g. in unit tests).
+} // namespace (reopened below)
+extern "C" { int (*ape_interp_overlay_active)(void)=nullptr; }
+namespace {
+std::atomic<bool> interp_overlay_native{false};
+std::atomic<uint64_t> interp_overlay_refused{0};
 uint64_t interp_fast_total[3]{}; // compares, builds, reuses since boot (the windows above reset)
 // Entry point used by every caller. The fast path serves only the live pair (the published frames),
 // read like prepare_display_sample reads them: on the GL owner, or by a debug command that holds
@@ -826,6 +1009,9 @@ bool geometry_samples(const Frame& old_frame,const Frame& new_frame,double alpha
     report_split();
     const int mode=interp_fast_mode.load();
     const bool live_pair=mode && &new_frame==published.get() && &old_frame==previous_gpu_frame.get();
+    if(interp_overlay_native.load(std::memory_order_relaxed) && !interp_overlay_prims.load(std::memory_order_relaxed) && ape_interp_overlay_active && ape_interp_overlay_active()) {
+        ++interp_overlay_refused;result.vertices.map->clear();result.error="mod overlay drawn outside the display list";return false;
+    }
     if(!live_pair)return geometry_samples_original(old_frame,new_frame,alpha,result);
     const uint64_t builds=interp_fast_builds.load(),reuses=interp_fast_reuses.load();
     const GeometrySamples* fast=nullptr;
@@ -844,6 +1030,7 @@ bool geometry_samples(const Frame& old_frame,const Frame& new_frame,double alpha
             }
     }
     result=*fast; // shares the pair's vertex table (valid until the next sample of any pair)
+    if(ok && (interp_reproject.load(std::memory_order_relaxed) || interp_billboard.load(std::memory_order_relaxed)))reproject_unknown(new_frame,fast_pair,result);
     return ok;
 }
 extern "C" int psx_live_register(const char* key,int (*handler)(const char* value,char* msg,size_t msg_cap));
@@ -863,6 +1050,124 @@ struct InterpFastInit {
         psx_live_register("PSX_X_INTERP_FAST",interp_fast_live);
     }
 } interp_fast_init;
+int interp_reproject_live(const char* value,char* msg,size_t cap) {
+    if(!value || (std::strcmp(value,"0") && std::strcmp(value,"1")))return -1;
+    const bool on=value[0]=='1',was=interp_reproject.exchange(on);
+    std::snprintf(msg,cap,"re-project unsourced polygons through the camera change %s (was %s)",on?"ON":"OFF",was?"ON":"OFF");return 0;
+}
+struct InterpReprojectInit {
+    InterpReprojectInit() {
+        const char* value=std::getenv("PSX_X_INTERP_REPROJECT");
+        interp_reproject=value && *value && std::strcmp(value,"0")!=0;
+        std::fprintf(stderr,"[interp] PSX_X_INTERP_REPROJECT %s (unsourced 3D polygons follow the interpolated camera; live key PSX_X_INTERP_REPROJECT=0|1)\n",
+            interp_reproject.load()?"ON":"OFF");
+        std::fflush(stderr);
+        psx_live_register("PSX_X_INTERP_REPROJECT",interp_reproject_live);
+    }
+} interp_reproject_init;
+int interp_flag_live(std::atomic<bool>& flag,const char* what,const char* value,char* msg,size_t cap) {
+    if(!value || (std::strcmp(value,"0") && std::strcmp(value,"1")))return -1;
+    const bool on=value[0]=='1',was=flag.exchange(on);
+    std::snprintf(msg,cap,"%s %s (was %s)",what,on?"ON":"OFF",was?"ON":"OFF");return 0;
+}
+int interp_billboard_live(const char* v,char* m,size_t c) {return interp_flag_live(interp_billboard,"billboard re-projection",v,m,c);}
+int interp_polylines_live(const char* v,char* m,size_t c) {return interp_flag_live(interp_polylines,"polylines as native segments",v,m,c);}
+struct InterpTagsInit {
+    InterpTagsInit() {
+        const char* b=std::getenv("PSX_X_INTERP_BILLBOARD");interp_billboard=b && *b && std::strcmp(b,"0")!=0;
+        std::fprintf(stderr,"[interp] PSX_X_INTERP_BILLBOARD %s (screen-space water rings re-projected at their centre depth; live key PSX_X_INTERP_BILLBOARD=0|1)%c",interp_billboard.load()?"ON":"OFF",10);
+        std::fflush(stderr);
+        psx_live_register("PSX_X_INTERP_BILLBOARD",interp_billboard_live);
+        const char* c=std::getenv("PSX_X_INTERP_POLYLINES");interp_polylines=c && *c && std::strcmp(c,"0")!=0;
+        std::fprintf(stderr,"[interp] PSX_X_INTERP_POLYLINES %s (GP0 polylines drawn as native segments instead of failing the image; live key PSX_X_INTERP_POLYLINES=0|1)%c",interp_polylines.load()?"ON":"OFF",10);
+        std::fflush(stderr);
+        psx_live_register("PSX_X_INTERP_POLYLINES",interp_polylines_live);
+    }
+} interp_tags_init;
+// PSX_X_INTERP_OVERLAY_PRIMS (OFF by default; live key PSX_X_INTERP_OVERLAY_PRIMS=0|1). The Quick Gadget Select row
+// is drawn with direct GP0 writes at VBlank, outside the display list. With the switch ON the row's latest GP0 words
+// (published by the plugin each VBlank, rectangles + E1/E2 only) are appended at the end of each captured frame as
+// packets without sources, so the interpolated image draws the row too, at its native position, on top: the
+// row stops flickering and the scene stays at 60 FPS. Takes precedence over PSX_X_INTERP_OVERLAY_NATIVE.
+} // namespace (reopened below)
+extern "C" { const uint32_t* ape_overlay_gp0_words_ptr=nullptr; const unsigned* ape_overlay_gp0_count_ptr=nullptr; } // set by the plugin
+namespace {
+std::atomic<uint64_t> overlay_frames{0},overlay_packets{0},overlay_rejected{0};
+void append_overlay_packets(Frame& frame) {
+    if(!interp_overlay_prims.load(std::memory_order_relaxed))return;
+    if(!ape_overlay_gp0_words_ptr || !ape_overlay_gp0_count_ptr)return;
+    const unsigned count=std::min(*ape_overlay_gp0_count_ptr,256u);
+    if(!count)return;
+    const uint32_t* w=ape_overlay_gp0_words_ptr;
+    // Validate the whole list first: only E1/E2 and rectangles, complete.
+    for(unsigned offset=0;offset<count;) {
+        const unsigned op=w[offset]>>24;const int length=gpu_gp0_command_word_count(uint8_t(op));
+        if(length<=0 || unsigned(length)>count-offset || !(op==0xE1 || op==0xE2 || (op&0xE0u)==0x60u)) {++overlay_rejected;return;}
+        offset+=unsigned(length);
+    }
+    if(frame.commands.size()+count>MaxWords || frame.packets.size()+count>MaxNodes) {++overlay_rejected;return;}
+    for(unsigned offset=0;offset<count;) {
+        const unsigned op=w[offset]>>24;const unsigned length=unsigned(gpu_gp0_command_word_count(uint8_t(op)));
+        Packet p{};p.address=0;p.first=uint32_t(frame.commands.size());p.words=length;
+        for(unsigned i=0;i<length;++i)frame.commands.push_back(w[offset+i]);
+        frame.packets.push_back(p);++overlay_packets;offset+=length;
+    }
+    ++overlay_frames;
+}
+int interp_overlay_prims_live(const char* v,char* m,size_t c) {return interp_flag_live(interp_overlay_prims,"overlay rows drawn in interpolated images",v,m,c);}
+struct InterpOverlayPrimsInit {
+    InterpOverlayPrimsInit() {
+        const char* a=std::getenv("PSX_X_INTERP_OVERLAY_PRIMS");interp_overlay_prims=a && *a && std::strcmp(a,"0")!=0;
+        std::fprintf(stderr,"[interp] PSX_X_INTERP_OVERLAY_PRIMS %s (Quick Gadget Select row drawn in interpolated images; live key PSX_X_INTERP_OVERLAY_PRIMS=0|1)%c",interp_overlay_prims.load()?"ON":"OFF",10);
+        std::fflush(stderr);
+        psx_live_register("PSX_X_INTERP_OVERLAY_PRIMS",interp_overlay_prims_live);
+    }
+} interp_overlay_prims_init;
+int interp_overlay_live(const char* value,char* msg,size_t cap) {
+    if(!value || (std::strcmp(value,"0") && std::strcmp(value,"1")))return -1;
+    const bool on=value[0]=='1',was=interp_overlay_native.exchange(on);
+    std::snprintf(msg,cap,"native frames while a vblank mod overlay is shown %s (was %s)",on?"ON":"OFF",was?"ON":"OFF");return 0;
+}
+struct InterpOverlayInit {
+    InterpOverlayInit() {
+        const char* value=std::getenv("PSX_X_INTERP_OVERLAY_NATIVE");
+        interp_overlay_native=value && *value && std::strcmp(value,"0")!=0;
+        std::fprintf(stderr,"[interp] PSX_X_INTERP_OVERLAY_NATIVE %s (native frames while the Quick Gadget Select row is open; live key PSX_X_INTERP_OVERLAY_NATIVE=0|1)%c",
+            interp_overlay_native.load()?"ON":"OFF",10);
+        std::fflush(stderr);
+        psx_live_register("PSX_X_INTERP_OVERLAY_NATIVE",interp_overlay_live);
+    }
+} interp_overlay_init;
+} // namespace (reopened below)
+// Test accessor: PSX_X_INTERP_REPROJECT round trip. A native corner re-projected into the same camera must land on
+// the same screen point; into a camera turned/moved, it must equal the explicit world transform. Returns the worst
+// screen error in pixels (or -1 when a step refused).
+extern "C" double ape_presentation_reproject_selftest() {
+    PsxPresentationCamera a{};a.focal_x=320;a.focal_y=300;a.center_x=192;a.center_y=120;a.near_z=16;
+    a.pose.rotation[0]=std::cos(.2);a.pose.rotation[2]=std::sin(.2);for(double& v:a.pose.scale)v=1;
+    a.pose.position[0]=100;a.pose.position[1]=-50;a.pose.position[2]=2000;
+    double worst=0;
+    for(int linear=0;linear<2;++linear) {
+        PsxPresentationCamera c=a;double inverse[9]={1,0,0,0,1,0,0,0,1};
+        if(linear) {const double m[9]={1.25,0,0,0,1,.05,0,0,1};std::memcpy(c.view_linear,m,sizeof m);c.flags=PSX_PRESENTATION_CAMERA_VIEW_LINEAR;
+            if(!inverse_linear(c.view_linear,inverse))return -1;}
+        const double xs[3][3]={{10.25,20.5,300},{191,119,4000},{370.75,233,812}};
+        for(const auto& q:xs) {
+            double view[3];if(!reproject_point(c,inverse,c,q[0],q[1],q[2],view))return -1;
+            double v[3]={view[0],view[1],view[2]};
+            if(c.flags) for(unsigned r=0;r<3;++r){v[r]=0;for(unsigned k=0;k<3;++k)v[r]+=c.view_linear[r*3+k]*view[k];}
+            worst=std::max(worst,std::max(std::abs(c.center_x+c.focal_x*v[0]/v[2]-q[0]),std::abs(c.center_y+c.focal_y*v[1]/v[2]-q[1])));
+            // into a moved camera: same world point
+            PsxPresentationCamera b=c;b.pose.position[0]+=40;b.pose.rotation[0]=std::cos(.25);b.pose.rotation[2]=std::sin(.25);
+            double vb[3],world[3],back[3];
+            if(!reproject_point(c,inverse,b,q[0],q[1],q[2],vb) || !psx_presentation_pose_point(&b.pose,vb,0,world))return -1;
+            double vc[3];if(!reproject_point(c,inverse,c,q[0],q[1],q[2],vc) || !psx_presentation_pose_point(&c.pose,vc,0,back))return -1;
+            for(unsigned k=0;k<3;++k)worst=std::max(worst,std::abs(world[k]-back[k])/q[2]);
+        }
+    }
+    return worst;
+}
+namespace {
 } // namespace (reopened below)
 // Test/diagnostic accessor (cumulative since boot): VERIFY compares, mismatches, pair builds, alpha reuses.
 extern "C" void ape_presentation_fast_stats(uint64_t* compares,uint64_t* mismatches,uint64_t* builds,uint64_t* reuses) {
@@ -872,6 +1177,17 @@ extern "C" void ape_presentation_fast_stats(uint64_t* compares,uint64_t* mismatc
     if(reuses)*reuses=interp_fast_total[2];
 }
 namespace {
+// PSX_X_INTERP_POLYLINES (OFF by default; live key PSX_X_INTERP_POLYLINES=0|1; needs PSX_X_INTERP_LINES). A GP0
+// polyline (0x48/0x58 family) made build_geometry_draws give up the whole interpolated image ("unsupported native
+// command requires whole-image fallback": Coral Cave near the shore, 26 frames per 50 s run). With the switch ON
+// it is drawn as its segments at native positions instead. The line test in build_geometry_draws
+// (ape_presentation_capture.cpp, a CONTRACT file) is redirected here with the function-like macro below, like
+// interpolated_phase: the contract file stays byte-identical. capture_list (above the include) is unaffected.
+inline bool interp_line_or_polyline(unsigned op,uint32_t words) {
+    if((op&0xE8u)==0x40u && words==((op&16u)?4u:3u))return true;
+    return interp_polylines.load(std::memory_order_relaxed) && (op&0xE8u)==0x48u && words>=((op&16u)?5u:4u);
+}
+#define plain_line(op_value,words_value) interp_line_or_polyline(op_value,words_value)
 // PSX_X_INTERP_LINES: one GP0 single line (0x40-0x47 mono, 0x50-0x57 shaded)
 // as the same 1-native-pixel quad as the Vulkan line path (line_quad). Endpoints
 // with GTE sources are sampled like polygon corners (near-plane clipped); others
@@ -880,6 +1196,21 @@ bool append_interp_line(const Frame& f,const GeometrySamples* geometry,const Gpu
     const Packet& p,const uint32_t* w,float color5,std::vector<PsxPresentationTriangle>& triangles,
     std::vector<PsxPresentationMaterial>& materials,uint32_t& sampled_triangles,const char*& error) {
     const unsigned op=w[0]>>24;
+    if(op&8u) {
+        // PSX_X_INTERP_POLYLINES: a polyline (0x48-0x4F mono, 0x58-0x5F shaded; the packet ends with its
+        // terminator word) is drawn as its single-line segments, each at the newer frame's native position.
+        const bool shaded_poly=(op&16u)!=0;
+        const unsigned vertices=shaded_poly?(p.words-1)/2:p.words-2;
+        Packet segment=p;for(auto& token:segment.source)token=0;segment.words=shaded_poly?4:3;
+        for(unsigned i=0;i+1<vertices;++i) {
+            uint32_t seg[4];
+            if(shaded_poly) {
+                seg[0]=(w[2*i]&0xFFFFFFu)|((op&~8u)<<24);seg[1]=w[2*i+1];seg[2]=w[2*i+2]&0xFFFFFFu;seg[3]=w[2*i+3];
+            } else {seg[0]=(w[0]&0xFFFFFFu)|((op&~8u)<<24);seg[1]=w[1+i];seg[2]=w[2+i];}
+            if(!append_interp_line(f,nullptr,env,segment,seg,color5,triangles,materials,sampled_triangles,error))return false;
+        }
+        ++polyline_drawn;return true;
+    }
     const bool shaded=(op&16)!=0;
     PsxPresentationMaterial m{};m.texture_version=f.texture_version;m.filter=f.filter;
     m.texture_window=env.texture_window;m.texpage=uint16_t(env.mode&511);
@@ -976,6 +1307,87 @@ struct InterpPhasesInit {
 // Test accessor: is this phase interpolated with the current switch state.
 extern "C" int ape_presentation_phase_interpolated(uint32_t phase) {return interp_phase_allowed_x(phase)?1:0;}
 namespace {
+// diag (playtest, session 20261206-s4): which polygons of the newest published frame carry no source token
+// (= drawn at the newer frame's native position in an interpolated image, i.e. they move at 30 Hz).
+// Registered only with PSX_X_PLAYTEST_DIAG=1.
+//   {"cmd":"mod_cmd","name":"ape.playtest","args":"unknown <path>"}  -> writes one line per material group
+//   (opcode, texpage, clut, count, screen bbox, summed screen area, first packet addresses) to <path>;
+//   the reply has the frame totals (polygons/area: mapped, partial, unknown, ui).
+// Read-only: copies nothing out of the frame but counts; changes no sampled value.
+namespace {
+int playtest_command(const char* args,char* reply,int cap) {
+    if(args && !std::strcmp(args,"env")) {
+        // Draw areas/offsets/phase of the two newest published frames (the "display binding" check input).
+        std::lock_guard<std::mutex> lock(published_mutex);
+        const Frame* f[2]={previous_gpu_frame.get(),published.get()};int n=0;
+        n+=std::snprintf(reply+n,size_t(cap-n),"{\"frames\":[");
+        for(unsigned i=0;i<2 && n<cap;++i) {
+            if(!f[i]){n+=std::snprintf(reply+n,size_t(cap-n),"%snull",i?",":"");continue;}
+            const auto& a=f[i]->environment.area;
+            n+=std::snprintf(reply+n,size_t(cap-n),"%s{\"serial\":%llu,\"phase\":%u,\"area\":[%d,%d,%d,%d],\"offset\":[%d,%d],\"packets\":%zu}",i?",":"",
+                (unsigned long long)f[i]->serial,f[i]->phase,int(a.left),int(a.top),int(a.right),int(a.bottom),int(a.offset_x),int(a.offset_y),f[i]->packets.size());
+        }
+        if(n<cap)std::snprintf(reply+n,size_t(cap-n),"]}");
+        return 0;
+    }
+    if(!args || std::strncmp(args,"unknown ",8)) {std::snprintf(reply,size_t(cap),"{\"error\":\"usage: unknown <path>\"}");return 0;}
+    struct Group {unsigned op=0,texpage=0,clut=0,n=0,tokens=0,live_tokens=0,words=0,depth=0,synthetic=0;int x0=1<<20,y0=1<<20,x1=-(1<<20),y1=-(1<<20);double area=0;uint32_t addr[4]{};};
+    std::map<std::tuple<unsigned,unsigned,unsigned>,Group> groups;
+    unsigned counts[4]{};double areas[4]{};uint64_t serial=0;uint32_t phase=0;
+    {
+        std::lock_guard<std::mutex> lock(published_mutex);
+        const Frame* f=published.get();
+        if(!f) {std::snprintf(reply,size_t(cap),"{\"error\":\"no published frame\"}");return 0;}
+        serial=f->serial;phase=f->phase;
+        for(const Packet& p:f->packets) {
+            const uint32_t* w=f->commands.data()+p.first;const unsigned op=w[0]>>24;
+            if((op&0xE0u)!=0x20u)continue;
+            const bool texture=(op&4)!=0,shaded=(op&16)!=0;
+            const unsigned n=(op&8)?4:3,stride=1+unsigned(texture)+unsigned(shaded);
+            if(p.words!=n*stride+unsigned(!shaded))continue;
+            unsigned known=0,synthetic=0,depth=0;for(unsigned i=0;i<n;++i) {known+=p.source[i]!=0 && !(p.source[i]>>63);synthetic+=(p.source[i]>>63)!=0;depth+=p.q[i]>0;}
+            int xs[4],ys[4];
+            for(unsigned j=0;j<n;++j) {const uint32_t xy=w[1+j*stride];xs[j]=(int32_t(xy&2047)^1024)-1024;ys[j]=(int32_t((xy>>16)&2047)^1024)-1024;}
+            const auto tri=[&](unsigned a,unsigned b,unsigned c) {return std::fabs(double(xs[b]-xs[a])*(ys[c]-ys[a])-double(xs[c]-xs[a])*(ys[b]-ys[a]))*.5;};
+            const double area=tri(0,1,2)+(n==4?tri(1,2,3):0.0);
+            const unsigned cls=p.ui?3:known==n?0:known?1:2;
+            ++counts[cls];areas[cls]+=area;
+            if(cls!=2)continue;
+            const unsigned texpage=texture?(w[2+stride]>>16)&0xFFFFu:0,clut=texture?w[2]>>16:0;
+            Group& g=groups[std::make_tuple(op&~3u,texpage,clut)];
+            g.op=op;g.texpage=texpage;g.clut=clut;
+            if(g.n<4)g.addr[g.n]=p.address;
+            for(unsigned j=0;j<n;++j) {
+                // Lineage still in the packet word now (the published frame's list may be overwritten by then:
+                // live_tokens counts words whose shadow still matches and carries a token).
+                const uint32_t a=p.address+4*(1+j*stride);++g.words;
+                if(psx_mod_read_word(a)==w[1+j*stride]) {if(pgxp_load_source(a,w[1+j*stride]))++g.live_tokens;}
+                else ++g.tokens; // word changed since capture (next frame reused the buffer)
+            }
+            ++g.n;g.area+=area;g.depth+=depth==n;g.synthetic+=synthetic==n;
+            for(unsigned j=0;j<n;++j) {g.x0=std::min(g.x0,xs[j]);g.y0=std::min(g.y0,ys[j]);g.x1=std::max(g.x1,xs[j]);g.y1=std::max(g.y1,ys[j]);}
+        }
+    }
+    std::vector<Group> list;for(auto& e:groups)list.push_back(e.second);
+    std::sort(list.begin(),list.end(),[](const Group& a,const Group& b){return a.area>b.area;});
+    if(FILE* out=std::fopen(args+8,"wb")) {
+        std::fprintf(out,"{\"serial\":%llu,\"phase\":%u,\"mapped\":[%u,%.0f],\"partial\":[%u,%.0f],\"unknown\":[%u,%.0f],\"ui\":[%u,%.0f]}\n",
+            (unsigned long long)serial,phase,counts[0],areas[0],counts[1],areas[1],counts[2],areas[2],counts[3],areas[3]);
+        for(const Group& g:list)
+            std::fprintf(out,"{\"op\":\"%02X\",\"texpage\":\"%04X\",\"clut\":\"%04X\",\"n\":%u,\"with_depth\":%u,\"reprojected\":%u,\"words\":%u,\"changed\":%u,\"live_tokens\":%u,\"area\":%.0f,\"bbox\":[%d,%d,%d,%d],\"addr\":[\"%08X\",\"%08X\",\"%08X\",\"%08X\"]}\n",
+                g.op,g.texpage,g.clut,g.n,g.depth,g.synthetic,g.words,g.tokens,g.live_tokens,g.area,g.x0,g.y0,g.x1,g.y1,g.addr[0],g.addr[1],g.addr[2],g.addr[3]);
+        std::fclose(out);
+    }
+    std::snprintf(reply,size_t(cap),"{\"serial\":%llu,\"phase\":%u,\"groups\":%u,\"mapped\":[%u,%.0f],\"partial\":[%u,%.0f],\"unknown\":[%u,%.0f],\"ui\":[%u,%.0f]}",
+        (unsigned long long)serial,phase,unsigned(list.size()),counts[0],areas[0],counts[1],areas[1],counts[2],areas[2],counts[3],areas[3]);
+    return 1;
+}
+
+struct PlaytestDiagInit {PlaytestDiagInit() {
+    const char* v=std::getenv("PSX_X_PLAYTEST_DIAG");
+    if(v && *v=='1')psx_mod_register_command("ape.playtest",playtest_command);
+}} playtest_diag_init;
+} // namespace (playtest diag)
 // diag (PSX_X_BIND_PROBE=1, log only): at DrawOTag, why skeletal packets carry no source tag.
 // For frames that have original-domain skeletal batches but no packet token resolving to a skeletal batch
 // (<=2 lines/s) and for normal frames (<=1 line/5 s): polygon vertex counts by tag state, whether untagged

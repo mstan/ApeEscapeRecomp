@@ -68,6 +68,12 @@ mod_instruction_sites = [
     "0x8001EC04",
     "0x8001ED20",
     "0x8001E828",
+    # playtest round 2 (PSX_X_INTERP_BILLBOARD, ape_presentation_sample.inc): water ripple ring emitter 0x8006FA10
+    # (both RTPS result stores + the packet end) and the screen-space sprite emitter 0x80069920 (packet end).
+    "0x8006FBD8",
+    "0x8006FBFC",
+    "0x8006FDAC",
+    "0x80069B6C",
 ]
 
 [runtime]
