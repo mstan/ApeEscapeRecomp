@@ -962,3 +962,70 @@ struct InterpPhasesInit {
 // Test accessor: is this phase interpolated with the current switch state.
 extern "C" int ape_presentation_phase_interpolated(uint32_t phase) {return interp_phase_allowed_x(phase)?1:0;}
 namespace {
+// diag (playtest, session 20261206-s4): which polygons of the newest published frame carry no source token
+// (= drawn at the newer frame's native position in an interpolated image, i.e. they move at 30 Hz).
+// Registered only with PSX_X_PLAYTEST_DIAG=1.
+//   {"cmd":"mod_cmd","name":"ape.playtest","args":"unknown <path>"}  -> writes one line per material group
+//   (opcode, texpage, clut, count, screen bbox, summed screen area, first packet addresses) to <path>;
+//   the reply has the frame totals (polygons/area: mapped, partial, unknown, ui).
+// Read-only: copies nothing out of the frame but counts; changes no sampled value.
+namespace {
+int playtest_command(const char* args,char* reply,int cap) {
+    if(!args || std::strncmp(args,"unknown ",8)) {std::snprintf(reply,size_t(cap),"{\"error\":\"usage: unknown <path>\"}");return 0;}
+    struct Group {unsigned op=0,texpage=0,clut=0,n=0,tokens=0,live_tokens=0,words=0,depth=0,synthetic=0;int x0=1<<20,y0=1<<20,x1=-(1<<20),y1=-(1<<20);double area=0;uint32_t addr[4]{};};
+    std::map<std::tuple<unsigned,unsigned,unsigned>,Group> groups;
+    unsigned counts[4]{};double areas[4]{};uint64_t serial=0;uint32_t phase=0;
+    {
+        std::lock_guard<std::mutex> lock(published_mutex);
+        const Frame* f=published.get();
+        if(!f) {std::snprintf(reply,size_t(cap),"{\"error\":\"no published frame\"}");return 0;}
+        serial=f->serial;phase=f->phase;
+        for(const Packet& p:f->packets) {
+            const uint32_t* w=f->commands.data()+p.first;const unsigned op=w[0]>>24;
+            if((op&0xE0u)!=0x20u)continue;
+            const bool texture=(op&4)!=0,shaded=(op&16)!=0;
+            const unsigned n=(op&8)?4:3,stride=1+unsigned(texture)+unsigned(shaded);
+            if(p.words!=n*stride+unsigned(!shaded))continue;
+            unsigned known=0,synthetic=0,depth=0;for(unsigned i=0;i<n;++i) {known+=p.source[i]!=0 && !(p.source[i]>>63);synthetic+=(p.source[i]>>63)!=0;depth+=p.q[i]>0;}
+            int xs[4],ys[4];
+            for(unsigned j=0;j<n;++j) {const uint32_t xy=w[1+j*stride];xs[j]=(int32_t(xy&2047)^1024)-1024;ys[j]=(int32_t((xy>>16)&2047)^1024)-1024;}
+            const auto tri=[&](unsigned a,unsigned b,unsigned c) {return std::fabs(double(xs[b]-xs[a])*(ys[c]-ys[a])-double(xs[c]-xs[a])*(ys[b]-ys[a]))*.5;};
+            const double area=tri(0,1,2)+(n==4?tri(1,2,3):0.0);
+            const unsigned cls=p.ui?3:known==n?0:known?1:2;
+            ++counts[cls];areas[cls]+=area;
+            if(cls!=2)continue;
+            const unsigned texpage=texture?(w[2+stride]>>16)&0xFFFFu:0,clut=texture?w[2]>>16:0;
+            Group& g=groups[std::make_tuple(op&~3u,texpage,clut)];
+            g.op=op;g.texpage=texpage;g.clut=clut;
+            if(g.n<4)g.addr[g.n]=p.address;
+            for(unsigned j=0;j<n;++j) {
+                // Lineage still in the packet word now (the published frame's list may be overwritten by then:
+                // live_tokens counts words whose shadow still matches and carries a token).
+                const uint32_t a=p.address+4*(1+j*stride);++g.words;
+                if(psx_mod_read_word(a)==w[1+j*stride]) {if(pgxp_load_source(a,w[1+j*stride]))++g.live_tokens;}
+                else ++g.tokens; // word changed since capture (next frame reused the buffer)
+            }
+            ++g.n;g.area+=area;g.depth+=depth==n;g.synthetic+=synthetic==n;
+            for(unsigned j=0;j<n;++j) {g.x0=std::min(g.x0,xs[j]);g.y0=std::min(g.y0,ys[j]);g.x1=std::max(g.x1,xs[j]);g.y1=std::max(g.y1,ys[j]);}
+        }
+    }
+    std::vector<Group> list;for(auto& e:groups)list.push_back(e.second);
+    std::sort(list.begin(),list.end(),[](const Group& a,const Group& b){return a.area>b.area;});
+    if(FILE* out=std::fopen(args+8,"wb")) {
+        std::fprintf(out,"{\"serial\":%llu,\"phase\":%u,\"mapped\":[%u,%.0f],\"partial\":[%u,%.0f],\"unknown\":[%u,%.0f],\"ui\":[%u,%.0f]}\n",
+            (unsigned long long)serial,phase,counts[0],areas[0],counts[1],areas[1],counts[2],areas[2],counts[3],areas[3]);
+        for(const Group& g:list)
+            std::fprintf(out,"{\"op\":\"%02X\",\"texpage\":\"%04X\",\"clut\":\"%04X\",\"n\":%u,\"with_depth\":%u,\"reprojected\":%u,\"words\":%u,\"changed\":%u,\"live_tokens\":%u,\"area\":%.0f,\"bbox\":[%d,%d,%d,%d],\"addr\":[\"%08X\",\"%08X\",\"%08X\",\"%08X\"]}\n",
+                g.op,g.texpage,g.clut,g.n,g.depth,g.synthetic,g.words,g.tokens,g.live_tokens,g.area,g.x0,g.y0,g.x1,g.y1,g.addr[0],g.addr[1],g.addr[2],g.addr[3]);
+        std::fclose(out);
+    }
+    std::snprintf(reply,size_t(cap),"{\"serial\":%llu,\"phase\":%u,\"groups\":%u,\"mapped\":[%u,%.0f],\"partial\":[%u,%.0f],\"unknown\":[%u,%.0f],\"ui\":[%u,%.0f]}",
+        (unsigned long long)serial,phase,unsigned(list.size()),counts[0],areas[0],counts[1],areas[1],counts[2],areas[2],counts[3],areas[3]);
+    return 1;
+}
+
+struct PlaytestDiagInit {PlaytestDiagInit() {
+    const char* v=std::getenv("PSX_X_PLAYTEST_DIAG");
+    if(v && *v=='1')psx_mod_register_command("ape.playtest",playtest_command);
+}} playtest_diag_init;
+}
