@@ -1082,13 +1082,14 @@ void sling_reticle_emitted(CPUState* cpu,uint32_t) {
 // head follows the interpolated blade and the newest segment grows in instead of popping. No added latency, no
 // extra polygons (at alpha 0 the new segment has zero width; the older segments are the same world points).
 std::atomic<bool> interp_swing_trail{false};
+std::atomic<bool> trail_capture_diag{false}; // PSX_X_GADGET_DIAG: record trail quads even with the switch OFF (tracker)
 struct TrailRecord {uint32_t first,words[4];double depth[4];bool head;};
 struct TrailFrame {uint64_t serial=0;std::vector<TrailRecord> records;};
 TrailFrame trail_frames[4];
 std::atomic<uint64_t> trail_recorded{0},trail_rejected{0},trail_used{0},trail_heads{0},trail_head_moved{0},trail_no_old_head{0};
 std::atomic<uint64_t> trail_shift_sum_mpx{0},trail_shift_max_mpx{0},trail_shift_n{0};
 void trail_quad_emitted(CPUState* cpu,uint32_t) {
-    if(!open || !writing || !interp_swing_trail.load(std::memory_order_relaxed))return;
+    if(!open || !writing || !(interp_swing_trail.load(std::memory_order_relaxed) || trail_capture_diag.load(std::memory_order_relaxed)))return;
     const uint32_t cmd=cpu->gpr[5]-0x1Cu;
     if(!ram(cmd,32,4)) {++trail_rejected;return;}
     TrailRecord r{};r.first=cmd&0xFFFFFFu;
@@ -1843,8 +1844,119 @@ double gd_turn_angle(const PsxPresentationPose& r0,const PsxPresentationPose& b0
     double dot=0;for(unsigned i=0;i<4;++i)dot+=q0[i]*q1[i];
     return 2*std::acos(std::min(1.0,std::fabs(dot)));
 }
+// diag (round 2): per-present motion tracker. {"cmd":"mod_cmd","name":"ape.gadget","args":"track <seconds> <path> [all]"}
+// records, for every live sample (every interpolated present), the screen position of each vertex of Spike
+// (800EC1E0) and of every skeletal/rigid model outside the camera domain (held gadgets) -- or of every
+// skeletal/rigid model with "all" -- plus, once per new submission, the native packet positions and how many bones
+// kept an identical matrix since the previous submission (pose holds). Written as text when the time is up.
+//   P t_ns old new alpha ok | V desc bone source_vertex cls(0 interp,1 snap,2 native) x y | N serial t_ns
+//   H serial spike_same spike_total gadget_same gadget_total
+struct TrackVert {uint32_t desc,bone,sv;uint8_t cls,kind,op;uint32_t asset,address;float x,y;};
+struct TrackBone {uint32_t desc,bone,asset;uint32_t m[8];};
+struct TrackRec {char kind;uint64_t t,a,b;double alpha;uint32_t c,d;std::vector<TrackVert> v;std::vector<TrackBone> bones;};
+std::mutex track_mutex;std::vector<TrackRec> track_recs;std::atomic<uint64_t> track_until{0};bool track_all=false,track_gouraud=false;uint32_t track_tp=0;
+char track_path[512];uint64_t track_last_new=0;
+bool track_tracked(const Batch& b) {
+    if(b.kind!=Skeletal && b.kind!=Rigid)return false;
+    if(track_all)return b.descriptor!=0x800F4650u;
+    return b.descriptor==0x800EC1E0u || (b.root_domain!=1 && b.descriptor!=0x800F4650u);
+}
+void track_write() {
+    FILE* f=std::fopen(track_path,"w");
+    if(f) {
+        for(const auto& r:track_recs) {
+            if(r.kind=='P')std::fprintf(f,"P %llu %llu %llu %.4f %u\n",(unsigned long long)r.t,(unsigned long long)r.a,(unsigned long long)r.b,r.alpha,r.c);
+            else if(r.kind=='N')std::fprintf(f,"N %llu %llu\n",(unsigned long long)r.a,(unsigned long long)r.t);
+            else std::fprintf(f,"H %llu %u %u %llu %llu\n",(unsigned long long)r.a,r.c,r.d,(unsigned long long)r.t,(unsigned long long)r.b);
+            for(const auto& v:r.v)std::fprintf(f,"V %08X %u %u %u %.2f %.2f %u %02X %08X %08X\n",v.desc,v.bone,v.sv,unsigned(v.cls),v.x,v.y,unsigned(v.kind),unsigned(v.op),v.asset,v.address);
+            for(const auto& b:r.bones)std::fprintf(f,"B %08X %u %08X %08X %08X %08X %08X %08X %08X %08X %08X\n",b.desc,b.bone,b.asset,b.m[0],b.m[1],b.m[2],b.m[3],b.m[4],b.m[5],b.m[6],b.m[7]);
+        }
+        std::fclose(f);
+    }
+    std::fprintf(stderr,"[gadget-track] wrote %u records to %s (%s)\n",unsigned(track_recs.size()),track_path,f?"ok":"FAILED");std::fflush(stderr);
+    track_recs.clear();track_recs.shrink_to_fit();
+}
+void gadget_track(const Frame& old_frame,const Frame& new_frame,const GeometrySamples& result,bool ok) {
+    const uint64_t until=track_until.load(std::memory_order_relaxed);
+    if(!until)return;
+    std::lock_guard<std::mutex> lock(track_mutex);
+    const uint64_t now=interp_now_ns();
+    if(now>until) {track_until=0;track_write();return;}
+    std::unordered_map<uint64_t,const Batch*> nsrc;for(const auto& batch:new_frame.batches)nsrc.emplace(batch.source,&batch);
+    const auto collect=[&](bool native,std::vector<TrackVert>& out) {
+        std::unordered_set<uint64_t> seen;
+        for(const Packet& p:new_frame.packets) {
+            if(p.ui)continue;
+            const uint32_t* w=new_frame.commands.data()+p.first;const unsigned op=w[0]>>24;
+            if((op&0xE0u)!=0x20u)continue;
+            const bool texture=(op&4)!=0,shaded=(op&16)!=0;
+            const unsigned n=(op&8)?4:3,stride=1+unsigned(texture)+unsigned(shaded);
+            if(p.words!=n*stride+unsigned(!shaded))continue;
+            for(unsigned j=0;j<n;++j) {
+                const uint64_t tok=p.source[j];if(!tok && (op&0xFCu)!=0x38u)continue;
+                if(!track_gouraud && !track_tp && (op&0xFCu)==0x38u && j<2 && (!tok || (tok&ReprojectToken))) {
+                    // swing trail head corners (desc 7EA11000): native packet position, or the sample when re-projected
+                    TrailRecord tr;
+                    if(trail_lookup(new_frame,p,tr) && tr.head) {
+                        const uint32_t xy=w[1+j*stride];
+                        TrackVert v{0x7EA11000u,0,j,2,9,uint8_t(op),0,p.address,float(((int32_t(xy&2047)^1024)-1024)+p.fraction_x[j]),float(((int32_t((xy>>16)&2047)^1024)-1024)+p.fraction_y[j])};
+                        if(!native && tok) {const auto f=result.vertices.find(tok);
+                            if(f!=result.vertices.end() && f->second.view[2]>0) {const auto& c=result.camera;
+                                v.x=float(c.focal_x*f->second.view[0]/f->second.view[2]+c.center_x);v.y=float(c.focal_y*f->second.view[1]/f->second.view[2]+c.center_y);v.cls=0;}}
+                        out.push_back(v);
+                    }
+                    continue;
+                }
+                if(!tok)continue;
+                const auto nb=nsrc.find(tok&~uint64_t(3));if(nb==nsrc.end())continue;
+                if(track_tp?(!texture || ((w[2+stride]>>16)&0xFFFFu)!=track_tp):track_gouraud?((op&0xFCu)!=0x38u || nb->second->descriptor==0x800EC1E0u):!track_tracked(*nb->second))continue;
+                const Batch& b=*nb->second;const uint32_t sv=b.source_vertex[tok&3];
+                const uint64_t key=(track_gouraud || track_tp)?(uint64_t(p.address)<<2|j):(uint64_t(b.descriptor)<<32)^(uint64_t(b.bone)<<20)^sv^(uint64_t(b.asset)<<44);
+                if(!seen.insert(key).second)continue;
+                TrackVert v{b.descriptor,b.bone,(track_gouraud || track_tp)?(p.address<<2|j):sv,2,uint8_t(b.kind),uint8_t(op),b.asset,p.address,0,0};
+                const uint32_t xy=w[1+j*stride];
+                v.x=float(((int32_t(xy&2047)^1024)-1024)+p.fraction_x[j]);v.y=float(((int32_t((xy>>16)&2047)^1024)-1024)+p.fraction_y[j]);
+                if(!native) {
+                    const auto f=result.vertices.find(tok);
+                    if(f!=result.vertices.end() && f->second.view[2]>0) {
+                        const auto& c=result.camera;
+                        v.x=float(c.focal_x*f->second.view[0]/f->second.view[2]+c.center_x);
+                        v.y=float(c.focal_y*f->second.view[1]/f->second.view[2]+c.center_y);
+                        v.cls=f->second.interpolated?0:1;
+                    }
+                }
+                out.push_back(v);
+            }
+        }
+    };
+    if(new_frame.serial!=track_last_new) {
+        track_last_new=new_frame.serial;
+        TrackRec n{'N',now,new_frame.serial,0,0,0,0,{},{}};collect(true,n.v);
+        {std::unordered_set<uint64_t> bseen;
+         for(const auto& b:new_frame.batches)if(track_tracked(b) && bseen.insert((uint64_t(b.descriptor)<<32)^(uint64_t(b.asset)<<12)^b.bone).second) {
+             TrackBone tb{b.descriptor,b.bone,b.asset,{}};std::memcpy(tb.m,b.matrix,sizeof tb.m);n.bones.push_back(tb);}}
+        track_recs.push_back(std::move(n));
+        // pose holds: same (lifetime, descriptor, asset, bone) with an identical matrix + root in the older submission
+        std::unordered_map<uint64_t,const Batch*> old_bones;
+        const auto bone_key=[](const Batch& b){return b.lifetime*1000003ull^(uint64_t(b.descriptor)<<20)^(uint64_t(b.asset)<<4)^b.bone;};
+        for(const auto& b:old_frame.batches)if(b.kind==Skeletal || b.kind==Rigid)old_bones.emplace(bone_key(b),&b);
+        uint32_t ss=0,st=0;uint64_t gs=0,gt=0;std::unordered_set<uint64_t> done;
+        for(const auto& b:new_frame.batches) {
+            if(!track_tracked(b) || !done.insert(bone_key(b)).second)continue;
+            const auto o=old_bones.find(bone_key(b));if(o==old_bones.end())continue;
+            const bool same=!std::memcmp(o->second->matrix,b.matrix,sizeof b.matrix) && !std::memcmp(o->second->local,b.local,sizeof b.local);
+            if(b.descriptor==0x800EC1E0u){++st;ss+=same;} else {++gt;gs+=same;}
+        }
+        track_recs.push_back(TrackRec{'H',gs,new_frame.serial,gt,0,ss,st,{},{}});
+    }
+    TrackRec r{'P',now,old_frame.serial,new_frame.serial,result.alpha,uint32_t(ok),0,{},{}};
+    if(ok)collect(false,r.v);
+    track_recs.push_back(std::move(r));
+}
 void gadget_diag(const Frame& old_frame,const Frame& new_frame,const GeometrySamples& result,bool ok) {
-    if(!gadget_diag_on.load(std::memory_order_relaxed) || !ok || !(result.alpha>.4 && result.alpha<.6))return;
+    if(!gadget_diag_on.load(std::memory_order_relaxed))return;
+    gadget_track(old_frame,new_frame,result,ok);
+    if(!ok || !(result.alpha>.4 && result.alpha<.6))return;
     char path[512];{std::lock_guard<std::mutex> lock(gadget_dump_mutex);std::memcpy(path,gadget_dump_path,sizeof path);gadget_dump_path[0]=0;}
     ++gd_pairs;
     const Batch* a=camera_reference(old_frame),*b=camera_reference(new_frame);
@@ -1999,6 +2111,17 @@ void gadget_diag(const Frame& old_frame,const Frame& new_frame,const GeometrySam
     }
 }
 int gadget_command(const char* args,char* reply,int cap) {
+    if(args && !std::strncmp(args,"track ",6)) {
+        char* end=nullptr;const double secs=std::strtod(args+6,&end);
+        if(!end || *end!=' ' || !(secs>0 && secs<120)) {std::snprintf(reply,size_t(cap),"{\"error\":\"usage: track <seconds> <path> [all]\"}");return 0;}
+        std::lock_guard<std::mutex> lock(track_mutex);
+        std::snprintf(track_path,sizeof track_path,"%s",end+1);
+        char* sp=std::strstr(track_path," all");track_all=sp!=nullptr;if(sp)*sp=0;
+        sp=std::strstr(track_path," gouraud");track_gouraud=sp!=nullptr;if(sp)*sp=0;
+        sp=std::strstr(track_path," tp=");track_tp=sp?uint32_t(std::strtoul(sp+4,nullptr,16)):0;if(sp)*sp=0;
+        track_recs.clear();track_last_new=0;track_until=interp_now_ns()+uint64_t(secs*1e9);
+        std::snprintf(reply,size_t(cap),"{\"tracking\":true}");return 1;
+    }
     if(!args || std::strncmp(args,"dump ",5)) {std::snprintf(reply,size_t(cap),"{\"error\":\"usage: dump <path>\"}");return 0;}
     {std::lock_guard<std::mutex> lock(gadget_dump_mutex);std::snprintf(gadget_dump_path,sizeof gadget_dump_path,"%s",args+5);}
     std::snprintf(reply,size_t(cap),"{\"queued\":true}");return 1;
@@ -2020,5 +2143,5 @@ struct GadgetInit {GadgetInit() {
     std::fflush(stderr);
     psx_live_register("PSX_X_INTERP_OWN_POSE",interp_own_pose_live);
     const char* d=std::getenv("PSX_X_GADGET_DIAG");gadget_diag_on=d && *d=='1';
-    if(gadget_diag_on.load())psx_mod_register_command("ape.gadget",gadget_command);
+    if(gadget_diag_on.load()){psx_mod_register_command("ape.gadget",gadget_command);trail_capture_diag=true;}
 }} gadget_init;
