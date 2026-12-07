@@ -94,6 +94,7 @@ extern "C" int psx_live_register(const char* key,psx_live_handler handler) {
 }
 extern "C" int ape_presentation_phase_interpolated(uint32_t phase);
 extern "C" int ape_presentation_scene_selftest();
+extern "C" int ape_presentation_shot_selftest();
 extern "C" double ape_presentation_reproject_selftest();
 extern "C" double ape_presentation_camera_ortho_selftest();
 extern "C" void ape_presentation_fast_stats(uint64_t*,uint64_t*,uint64_t*,uint64_t*);
@@ -255,6 +256,8 @@ int main() {
      for(uint32_t p=0;p<256;++p)assert(ape_presentation_phase_interpolated(p)==(p>=2 && p<=6));
      assert(scene_handlers.count("PSX_X_INTERP_SCENE_CUT") && scene_handlers.count("PSX_X_INTERP_EMPTY_SKIP"));
      const int st=ape_presentation_scene_selftest();if(st)std::cerr<<"scene selftest check "<<st<<" failed"<<std::endl;assert(st==0);}
+    // PSX_X_INTERP_SHOT_HOLD: once a non-play shot shows a native pair it stays native until a cut/phase change.
+    {const int st=ape_presentation_shot_selftest();if(st)std::cerr<<"shot selftest check "<<st<<" failed"<<std::endl;assert(st==0);}
     // PSX_X_INTERP_REPROJECT: native corner -> world -> camera round trip is exact (with and without view_linear).
     {const double e=ape_presentation_reproject_selftest();assert(e>=0 && e<1e-6);}
     // PSX_X_INTERP_CAMERA_ORTHO: the logged sheared camera is refused strictly, split into rotation + view_linear,

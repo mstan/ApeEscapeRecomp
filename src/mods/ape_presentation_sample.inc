@@ -1537,8 +1537,113 @@ uint64_t interp_fast_total[3]{}; // compares, builds, reuses since boot (the win
 // Entry point used by every caller. The fast path serves only the live pair (the published frames),
 // read like prepare_display_sample reads them: on the GL owner, or by a debug command that holds
 // GL ownership and published_mutex. Debug commands on copied frames take the original path.
-void gadget_diag(const Frame& old_frame,const Frame& new_frame,const GeometrySamples& result,bool ok); // diag, end of file
+// ---- PSX_X_INTERP_SHOT_HOLD (helper cutscene2, session 20261207-s5; OFF by default; live key) -------------
+// Outside play a "shot" (same phase, no camera cut) could alternate between interpolated pairs and pairs that
+// fall back to the native frame (opening: "unknown geometry failure" = nothing paired, display binding/pair
+// gaps): the image flips between the high-res geometry render and the native frame several times per second.
+// ON: in every phase except play (3/4/5), once a pair of the shot is shown native (any refusal, or a pair the
+// guards dropped before sampling), every later pair of that shot is native too, until the next shot boundary
+// (phase change, camera cut, title reset). Optional recovery: PSX_X_INTERP_SHOT_HOLD_RECOVER=n (default 0 =
+// never) re-enables interpolation after n consecutive good pairs (one switch, not flicker).
+// The verdict is made once per pair (first sample, the emulation thread's midpoint) and reused for every
+// other alpha of that pair (display-rate samples), so a pair is wholly interpolated or wholly native.
+// [interp-shot] 5 s line (always counted, applied only when ON): per phase pairs, raw ok, shown, held, and
+// "flips" = shown native<->interpolated changes inside a shot (not at a cut/phase change) = visible flicker.
+extern "C" int psx_live_register(const char* key,int (*handler)(const char* value,char* msg,size_t msg_cap));
+std::atomic<bool> interp_shot_hold{false};
+std::atomic<uint32_t> interp_shot_recover{0};
+struct ShotState {
+    uint64_t epoch=0,last_serial=0;uint32_t last_phase=~0u;
+    bool held=false,last_shown=false,have=false;uint32_t ok_run=0;
+    uint64_t verdict_serial=0;bool verdict_shown=false;
+};
+ShotState shot_state;
+struct ShotStats {uint32_t pairs=0,raw_ok=0,shown=0,held=0,flips=0,gaps=0,cuts=0;};
+ShotStats shot_stats[64];
+inline bool shot_play_phase(uint32_t phase) {return phase==3 || phase==4 || phase==5;}
+// Pure decision (unit-tested): returns whether pair (old_serial -> new_serial) is shown interpolated.
+// raw_ok = the pair sampled with something paired; cut = refused as a camera cut (shot boundary itself).
+bool shot_decide(ShotState& st,bool hold_on,uint32_t recover,uint64_t epoch,uint64_t old_serial,uint64_t new_serial,
+                 uint32_t old_phase,uint32_t new_phase,bool raw_ok,bool cut) {
+    ShotStats& ss=shot_stats[new_phase&63];++ss.pairs;if(raw_ok)++ss.raw_ok;if(cut)++ss.cuts;
+    const bool boundary=epoch!=st.epoch || old_phase!=new_phase || new_phase!=st.last_phase || cut;
+    const bool gap=st.have && !boundary && st.last_serial!=old_serial; // pairs in between were native (early refusal)
+    if(gap)++ss.gaps;
+    if(boundary || shot_play_phase(new_phase)) {st.held=false;st.ok_run=0;}
+    if(gap && !shot_play_phase(new_phase)) {st.held=true;st.ok_run=0;}
+    if(!raw_ok && !cut && !shot_play_phase(new_phase)) {st.held=true;st.ok_run=0;}
+    if(raw_ok) {++st.ok_run;if(st.held && recover && st.ok_run>recover)st.held=false;}
+    const bool shown=raw_ok && !(hold_on && st.held);
+    if(!shown && raw_ok)++ss.held;
+    if(shown)++ss.shown;
+    // flicker: a change of the shown state inside a shot; a gap counts as native shown in between
+    if(st.have && !boundary) {
+        if(gap) ss.flips+=(st.last_shown?1:0)+(shown?1:0);
+        else if(shown!=st.last_shown) ++ss.flips;
+    }
+    st.epoch=epoch;st.last_serial=new_serial;st.last_phase=new_phase;st.last_shown=shown;st.have=true;
+    return shown;
+}
+void shot_report() {
+    static uint64_t win_ms=0;const uint64_t now_ms=SDL_GetTicks();
+    if(!win_ms)win_ms=now_ms;
+    if(now_ms-win_ms<5000)return;
+    win_ms=now_ms;bool any=false;
+    for(unsigned ph=0;ph<64;++ph) {
+        ShotStats& ss=shot_stats[ph];if(!ss.pairs)continue;
+        if(!any)std::fprintf(stderr,"[interp-shot] t=%.1fs hold=%s",now_ms/1000.0,interp_shot_hold.load()?"ON":"OFF");
+        any=true;
+        std::fprintf(stderr," | ph%u pairs=%u ok=%u shown=%u held=%u gaps=%u cuts=%u flips=%u",ph,ss.pairs,ss.raw_ok,ss.shown,ss.held,ss.gaps,ss.cuts,ss.flips);
+        ss=ShotStats{};
+    }
+    if(any) {std::fputc('\n',stderr);std::fflush(stderr);}
+}
+bool geometry_samples_unheld(const Frame& old_frame,const Frame& new_frame,double alpha,GeometrySamples& result);
 bool geometry_samples(const Frame& old_frame,const Frame& new_frame,double alpha,GeometrySamples& result) {
+    const bool ok=geometry_samples_unheld(old_frame,new_frame,alpha,result);
+    // Only the live pair carries shot state (debug commands on copied frames are not judged).
+    if(&new_frame!=published.get() || &old_frame!=previous_gpu_frame.get())return ok;
+    ShotState& st=shot_state;
+    if(st.verdict_serial!=new_frame.serial+1 || st.epoch!=new_frame.epoch) {
+        shot_report();
+        const bool raw_ok=ok && result.paired;
+        const bool cut=!ok && result.error && (!std::strcmp(result.error,"scene camera cut") || !std::strcmp(result.error,"camera cut"));
+        st.verdict_shown=shot_decide(st,interp_shot_hold.load(std::memory_order_relaxed),interp_shot_recover.load(std::memory_order_relaxed),
+            new_frame.epoch,old_frame.serial,new_frame.serial,old_frame.phase,new_frame.phase,raw_ok,cut);
+        st.verdict_serial=new_frame.serial+1;
+        static const bool shot_diag=[]{const char* d=std::getenv("PSX_X_INTERP_SHOT_DIAG");return d && *d=='1';}();
+        if(shot_diag)std::fprintf(stderr,"[shot] t=%.3fs s=%llu ph=%u/%u ok=%d paired=%u shown=%d held=%d err=%s\n",SDL_GetTicks()/1000.0,
+            (unsigned long long)new_frame.serial,old_frame.phase,new_frame.phase,int(ok),result.paired,int(st.verdict_shown),int(st.held),ok?"-":result.error);
+        if(shot_diag && !result.paired) {
+            // why nothing paired: key components that differ between the frames
+            std::unordered_set<uint64_t> lo,ln,dlo,dln;unsigned zo=0,zn=0;
+            for(const auto& b:old_frame.batches) {lo.insert(b.lifetime);dlo.insert(uint64_t(b.descriptor)<<32|b.asset);zo+=!b.lifetime;}
+            for(const auto& b:new_frame.batches) {ln.insert(b.lifetime);dln.insert(uint64_t(b.descriptor)<<32|b.asset);zn+=!b.lifetime;}
+            unsigned lc=0,dc=0;for(auto x:ln)lc+=lo.count(x);for(auto& x:dln)dc+=dlo.count(x);
+            std::fprintf(stderr,"[shot-key] s=%llu batches %zu/%zu lifetimes %zu/%zu common %u zero %u/%u desc %zu/%zu common %u constructions=%llu\n",
+                (unsigned long long)new_frame.serial,old_frame.batches.size(),new_frame.batches.size(),lo.size(),ln.size(),lc,zo,zn,
+                dlo.size(),dln.size(),dc,(unsigned long long)constructions.load());
+            const auto& oc=fast_pair.old_camera;const auto& nc=fast_pair.new_camera;
+            std::fprintf(stderr,"[shot-cam] s=%llu focal %.4f/%.4f -> %.4f/%.4f center %.3f/%.3f -> %.3f/%.3f near %.3f -> %.3f\n",
+                (unsigned long long)new_frame.serial,oc.focal_x,oc.focal_y,nc.focal_x,nc.focal_y,oc.center_x,oc.center_y,nc.center_x,nc.center_y,oc.near_z,nc.near_z);
+        }
+    }
+    if(ok && result.paired && !st.verdict_shown) {result.error="shot held native";return false;}
+    return ok;
+}
+struct ShotHoldInit {ShotHoldInit() {
+    const char* v=std::getenv("PSX_X_INTERP_SHOT_HOLD");interp_shot_hold=v && *v && std::strcmp(v,"0")!=0;
+    const char* r=std::getenv("PSX_X_INTERP_SHOT_HOLD_RECOVER");interp_shot_recover=r && *r ? uint32_t(std::max(0,std::atoi(r))) : 0u;
+    std::fprintf(stderr,"[interp] PSX_X_INTERP_SHOT_HOLD %s (outside play a shot with a native pair stays native until the next cut/phase change; recover after %u good pairs, 0 = never; live key PSX_X_INTERP_SHOT_HOLD=0|1)\n",
+        interp_shot_hold.load()?"ON":"OFF",interp_shot_recover.load());
+    std::fflush(stderr);
+    psx_live_register("PSX_X_INTERP_SHOT_HOLD",[](const char* value,char* msg,size_t cap)->int {
+        if(!value || (std::strcmp(value,"0") && std::strcmp(value,"1")))return -1;
+        const bool on=value[0]=='1',was=interp_shot_hold.exchange(on);
+        std::snprintf(msg,cap,"shot hold %s (was %s)",on?"ON":"OFF",was?"ON":"OFF");return 0;});
+}} shot_hold_init;
+void gadget_diag(const Frame& old_frame,const Frame& new_frame,const GeometrySamples& result,bool ok); // diag, end of file
+bool geometry_samples_unheld(const Frame& old_frame,const Frame& new_frame,double alpha,GeometrySamples& result) {
     report_split();
     const int mode=interp_fast_mode.load();
     const bool live_pair=mode && &new_frame==published.get() && &old_frame==previous_gpu_frame.get();
@@ -2047,6 +2152,43 @@ extern "C" int ape_presentation_scene_selftest() {
     check(!interp_skip_empty_submission(*f[4]),14);                      // OFF: kept
     empty_area_valid=false;
     interp_scene_cut_on=cut_was;interp_empty_skip=skip_was;
+    return fail;
+}
+// Test accessor (cutscene2 helper): PSX_X_INTERP_SHOT_HOLD decisions on a synthetic pair sequence.
+// Returns 0 when every expectation holds, else the number of the first failed check.
+extern "C" int ape_presentation_shot_selftest() {
+    int fail=0;const auto check=[&](bool ok,int id){if(!ok && !fail)fail=id;};
+    ShotState st;uint64_t s=10;
+    const auto pair=[&](bool hold,uint32_t ph,bool ok,bool cut=false,uint32_t recover=0,uint64_t skip=0)->bool {
+        s+=skip;const bool r=shot_decide(st,hold,recover,1,s,s+1,ph,ph,ok,cut);s+=1;return r;};
+    // OFF: shown = raw outcome
+    check(pair(false,0,true) && !pair(false,0,false) && pair(false,0,true),1);
+    // ON, phase 0: ok, ok, fail -> held for the rest of the shot even when later pairs are ok
+    st=ShotState{};
+    check(pair(true,0,true) && pair(true,0,true),2);
+    check(!pair(true,0,false),3);
+    check(!pair(true,0,true) && !pair(true,0,true),4);
+    // a camera cut is a boundary: the cut pair is native, the next shot starts interpolated again
+    check(!pair(true,0,false,true),5);
+    check(pair(true,0,true),6);
+    // a gap (pairs refused before sampling) inside the shot holds it
+    check(!pair(true,0,true,false,0,1),7);
+    // phase change is a boundary
+    check(shot_decide(st,true,0,1,s,s+1,0,7,true,false),8);s+=1;
+    check(pair(true,7,true),9);
+    // play (phase 3) is never held
+    st=ShotState{};
+    check(pair(true,3,true) && !pair(true,3,false) && pair(true,3,true),10);
+    check(pair(true,3,true,false,0,1),11);
+    // recovery after n good pairs
+    st=ShotState{};
+    check(pair(true,0,true,false,2) && !pair(true,0,false,false,2),12);
+    check(!pair(true,0,true,false,2) && !pair(true,0,true,false,2),13);
+    check(pair(true,0,true,false,2),14);
+    // epoch change (title reset) is a boundary
+    st=ShotState{};pair(true,0,false);
+    check(shot_decide(st,true,0,2,s,s+1,0,0,true,false),15);
+    for(auto& x:shot_stats)x=ShotStats{};
     return fail;
 }
 namespace {
