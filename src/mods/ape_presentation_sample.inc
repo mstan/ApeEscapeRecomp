@@ -850,6 +850,77 @@ bool reproject_point(const PsxPresentationCamera& from,const double from_inverse
     return psx_presentation_pose_point(&from.pose,calibrated,0,world) && psx_presentation_pose_point(&to.pose,world,1,out) &&
         std::isfinite(out[0]) && std::isfinite(out[1]) && std::isfinite(out[2]);
 }
+// PSX_X_INTERP_BILLBOARD (OFF by default; live key PSX_X_INTERP_BILLBOARD=0|1). Water effect quads whose corners
+// are copied into the packet through plain LW/SW (no PGXP word lineage, so neither a source token nor a depth):
+//  - ripple rings, routine 0x8006FA10: per ring step two RTPS (inner/outer radius of the ring in the effect's own
+//    matrix composed with the camera), stored by SWC2 into scratch 0x1F800084 + 4k; each quad = steps i, i+1.
+//    Hooks 0x8006FBD8/0x8006FBFC (the two SWC2) record each slot's SXY word and its projected depth (SZ3);
+//    hook 0x8006FDAC (packet complete) maps the four packet corners to their slots (word-checked);
+//  - screen-space sprites, routine 0x80069920 (one RTPS of the centre, corners = centre +- size/depth):
+//    hook 0x80069B6C records the centre depth (SZ3, checked against the routine's copy at 0x1F800004) for all 4.
+// In interpolated images each recorded packet's corners are re-projected through the camera change at their
+// depth (PSX_X_INTERP_REPROJECT math), so the rings move with the world at 60 Hz. Their own animation stays 30 Hz.
+std::atomic<bool> interp_billboard{false};
+struct BillboardRecord {uint32_t first,words[4];double depth[4];};
+struct BillboardFrame {uint64_t serial=0;std::vector<BillboardRecord> records;};
+std::mutex billboard_mutex;
+BillboardFrame billboard_frames[4];
+std::atomic<uint64_t> bb_recorded{0},bb_rejected{0},bb_used{0},bb_missing{0};
+std::atomic<uint64_t> ring_vertices{0},ring_packets{0},ring_rejected{0};
+struct RingSlot {uint32_t word=0,depth=0;};
+RingSlot ring_slots[64];
+void billboard_record(uint32_t packet,const double depth[4]) {
+    BillboardRecord r{};r.first=(packet+4)&0xFFFFFFu;
+    for(unsigned i=0;i<4;++i) {r.words[i]=psx_mod_read_word(packet+8+8*i);r.depth[i]=depth[i];}
+    std::lock_guard<std::mutex> lock(billboard_mutex);
+    BillboardFrame& f=billboard_frames[writing->serial&3];
+    if(f.serial!=writing->serial){f.serial=writing->serial;f.records.clear();}
+    if(f.records.size()<2048){f.records.push_back(r);++bb_recorded;}
+}
+void billboard_emitted(CPUState* cpu,uint32_t) {
+    if(!open || !writing || !interp_billboard.load(std::memory_order_relaxed))return;
+    const uint32_t packet=cpu->gpr[11],sz=cpu->gte_data[19]&0xFFFFu;
+    if(!ram(packet,40,4) || !sz || psx_mod_read_word(0x1F800004u)!=(sz>>2)){++bb_rejected;return;}
+    const double depth[4]={double(sz),double(sz),double(sz),double(sz)};
+    billboard_record(packet,depth);
+}
+void ring_vertex_projected(CPUState* cpu,uint32_t) {
+    if(!open || !interp_billboard.load(std::memory_order_relaxed))return;
+    const uint32_t slot=(cpu->gpr[18]-0x1F800084u)/4;
+    if(cpu->gpr[18]<0x1F800084u || slot>=64){++ring_rejected;return;}
+    ring_slots[slot].word=cpu->gte_data[14];ring_slots[slot].depth=cpu->gte_data[19]&0xFFFFu;++ring_vertices;
+}
+void ring_packet_emitted(CPUState* cpu,uint32_t) {
+    if(!open || !writing || !interp_billboard.load(std::memory_order_relaxed))return;
+    const uint32_t packet=cpu->gpr[5]-0x24u;
+    // Corner sources as the routine reads them: t6, a3-4, a3-8, a3 (scratch slot addresses).
+    const uint32_t from[4]={cpu->gpr[14],cpu->gpr[7]-4,cpu->gpr[7]-8,cpu->gpr[7]};
+    if(!ram(packet,40,4)){++ring_rejected;return;}
+    double depth[4];
+    for(unsigned i=0;i<4;++i) {
+        const uint32_t slot=(from[i]-0x1F800084u)/4;
+        if(from[i]<0x1F800084u || slot>=64 || !ring_slots[slot].depth ||
+                ring_slots[slot].word!=psx_mod_read_word(packet+8+8*i)){++ring_rejected;return;}
+        depth[i]=double(ring_slots[slot].depth);
+    }
+    billboard_record(packet,depth);++ring_packets;
+}
+// Per-corner depths of a recorded packet of frame `f`; false when none.
+bool billboard_depth(const Frame& f,const Packet& packet,double depth[4]) {
+    // The list drawn at a frame's DrawOTag was mostly built during the previous frame (double-buffered OT):
+    // look in both, newest first; address + all four corner words must match.
+    std::lock_guard<std::mutex> lock(billboard_mutex);
+    const uint32_t* w=f.commands.data()+packet.first;
+    if(packet.words!=9)return false;
+    for(uint64_t serial:{f.serial,f.serial-1}) {
+        const BillboardFrame& b=billboard_frames[serial&3];
+        if(b.serial!=serial)continue;
+        for(const auto& r:b.records)
+            if(r.first==(packet.address&0xFFFFFFu) && w[1]==r.words[0] && w[3]==r.words[1] &&
+                    w[5]==r.words[2] && w[7]==r.words[3]) {for(unsigned i=0;i<4;++i)depth[i]=r.depth[i];return true;}
+    }
+    return false;
+}
 void reproject_unknown(const Frame& f,const FastPair& p,GeometrySamples& result) {
     if(!p.reproject_ok)return;
     uint64_t done=0,no_depth=0,failed=0,guarded=0;
@@ -865,13 +936,20 @@ void reproject_unknown(const Frame& f,const FastPair& p,GeometrySamples& result)
         bool unknown=true;
         for(unsigned j=0;j<n;++j)if(packet.source[j] && !(packet.source[j]&ReprojectToken))unknown=false;
         if(!unknown)continue;
+        const bool all_depth=[&]{for(unsigned j=0;j<n;++j)if(!(packet.q[j]>0))return false;return true;}();
+        bool billboard=false;double billboard_z[4]{};
+        if(interp_billboard.load(std::memory_order_relaxed) && n==4 && texture && !shaded) {
+            billboard=billboard_depth(f,packet,billboard_z);
+            if(billboard)++bb_used;else if(!all_depth)++bb_missing;
+        }
+        if(!billboard && !interp_reproject.load(std::memory_order_relaxed))continue;
         PsxPresentationSample corner[4]{};bool ok=true;double shift=0;
         for(unsigned j=0;j<n && ok;++j) {
-            if(!(packet.q[j]>0)) {++no_depth;ok=false;break;}
+            if(!billboard && !(packet.q[j]>0)) {++no_depth;ok=false;break;}
             const uint32_t xy=w[1+j*stride];
             const double x=((int32_t(xy&2047)^1024)-1024)+packet.fraction_x[j];
             const double y=((int32_t((xy>>16)&2047)^1024)-1024)+packet.fraction_y[j];
-            if(!reproject_point(p.new_camera,p.new_inverse,result.camera,x,y,1.0/packet.q[j],corner[j].view)) {++failed;ok=false;break;}
+            if(!reproject_point(p.new_camera,p.new_inverse,result.camera,x,y,billboard?billboard_z[j]:1.0/packet.q[j],corner[j].view)) {++failed;ok=false;break;}
             corner[j].interpolated=1;
             // Guard: a corner near/behind the camera plane or moved further than any half-frame camera step
             // plausibly moves a world point (depth error, clamped GTE depth) keeps the whole polygon native.
@@ -901,6 +979,10 @@ void reproject_unknown(const Frame& f,const FastPair& p,GeometrySamples& result)
             (unsigned long long)reproject_packets.exchange(0),(unsigned long long)reproject_no_depth.exchange(0),
             (unsigned long long)reproject_fail.exchange(0),(unsigned long long)reproject_guarded.exchange(0),(unsigned long long)mp,mp?sum/1000.0/mp:0.0,
             reproject_shift_max_mpx.exchange(0)/1000.0,(unsigned long long)reproject_shift_over1.exchange(0),10);
+        if(interp_billboard.load())
+            std::fprintf(stderr,"[interp-tags] t=%.1fs billboard recorded=%llu rejected=%llu used=%llu missing=%llu | ring vertices=%llu packets=%llu rejected=%llu%c",now_ms/1000.0,
+                (unsigned long long)bb_recorded.exchange(0),(unsigned long long)bb_rejected.exchange(0),(unsigned long long)bb_used.exchange(0),(unsigned long long)bb_missing.exchange(0),
+                (unsigned long long)ring_vertices.exchange(0),(unsigned long long)ring_packets.exchange(0),(unsigned long long)ring_rejected.exchange(0),10);
         std::fflush(stderr);win_ms=now_ms;
     }
 }
@@ -945,7 +1027,7 @@ bool geometry_samples(const Frame& old_frame,const Frame& new_frame,double alpha
             }
     }
     result=*fast; // shares the pair's vertex table (valid until the next sample of any pair)
-    if(ok && interp_reproject.load(std::memory_order_relaxed))reproject_unknown(new_frame,fast_pair,result);
+    if(ok && (interp_reproject.load(std::memory_order_relaxed) || interp_billboard.load(std::memory_order_relaxed)))reproject_unknown(new_frame,fast_pair,result);
     return ok;
 }
 extern "C" int psx_live_register(const char* key,int (*handler)(const char* value,char* msg,size_t msg_cap));
@@ -980,6 +1062,20 @@ struct InterpReprojectInit {
         psx_live_register("PSX_X_INTERP_REPROJECT",interp_reproject_live);
     }
 } interp_reproject_init;
+int interp_flag_live(std::atomic<bool>& flag,const char* what,const char* value,char* msg,size_t cap) {
+    if(!value || (std::strcmp(value,"0") && std::strcmp(value,"1")))return -1;
+    const bool on=value[0]=='1',was=flag.exchange(on);
+    std::snprintf(msg,cap,"%s %s (was %s)",what,on?"ON":"OFF",was?"ON":"OFF");return 0;
+}
+int interp_billboard_live(const char* v,char* m,size_t c) {return interp_flag_live(interp_billboard,"billboard re-projection",v,m,c);}
+struct InterpTagsInit {
+    InterpTagsInit() {
+        const char* b=std::getenv("PSX_X_INTERP_BILLBOARD");interp_billboard=b && *b && std::strcmp(b,"0")!=0;
+        std::fprintf(stderr,"[interp] PSX_X_INTERP_BILLBOARD %s (screen-space water rings re-projected at their centre depth; live key PSX_X_INTERP_BILLBOARD=0|1)%c",interp_billboard.load()?"ON":"OFF",10);
+        std::fflush(stderr);
+        psx_live_register("PSX_X_INTERP_BILLBOARD",interp_billboard_live);
+    }
+} interp_tags_init;
 int interp_overlay_live(const char* value,char* msg,size_t cap) {
     if(!value || (std::strcmp(value,"0") && std::strcmp(value,"1")))return -1;
     const bool on=value[0]=='1',was=interp_overlay_native.exchange(on);

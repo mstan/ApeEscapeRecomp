@@ -1794,6 +1794,11 @@ static const PSXModNativeInstructionAdapter CaptureAdapters[] = {
     {0x8001EC04u,0x86220000u,subdivided},
     {0x8001ED20u,0x86220008u,subdivided},
     {0x8001E828u,0x27BDFFC0u,subdivided},
+    // playtest round 2 (ape_presentation_sample.inc; inert unless PSX_X_INTERP_BILLBOARD).
+    {0x8006FBD8u,0xEA4E0000u,ring_vertex_projected},
+    {0x8006FBFCu,0xEA4E0000u,ring_vertex_projected},
+    {0x8006FDACu,0x24A50028u,ring_packet_emitted},
+    {0x80069B6Cu,0x8E220004u,billboard_emitted},
 
 };
 extern "C" int psx_game_text_native_ok(uint32_t);
