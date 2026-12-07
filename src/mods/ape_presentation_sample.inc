@@ -682,6 +682,8 @@ struct FastFrame {
 };
 FastFrame fast_frames[3];
 uint64_t fast_clock=0;
+struct DescDiag {bool on=false;uint32_t lo=0,hi=0,last_kind=0,last_dom=0;uint64_t last_life=0,batches=0,b_admit=0,b_lens=0,b_camera=0,b_proj=0,slots=0,paired=0,no_old=0,d_life=0,d_asset=0,d_inst=0,d_other=0,native=0,not_ok=0,win=0,line=0,jn=0,jfar=0,tbig=0,jline=0;double jsum=0,jmax=0,tmax=0;struct Per {uint64_t v[5]={};};std::map<uint32_t,Per> per;};
+DescDiag desc_diag;
 void fast_frame_build(FastFrame& w,const Frame& f) {
     w.frame=&f;w.serial=f.serial;w.epoch=f.epoch;w.batch_count=f.batches.size();w.packet_count=f.packets.size();
     w.drawn_key=interp_drawn_key.load(std::memory_order_relaxed);w.own_pose=interp_own_pose.load(std::memory_order_relaxed);
@@ -724,6 +726,13 @@ void fast_frame_build(FastFrame& w,const Frame& f) {
     struct Entry {VertexKey key;uint32_t order;};
     std::vector<Entry> entries;const bool own_pose=w.own_pose;
     for(const auto& b:f.batches) {
+        if(desc_diag.on && b.descriptor>=desc_diag.lo && b.descriptor<=desc_diag.hi) {
+            ++desc_diag.batches;
+            if(!admitted_source(b,own_pose)) {++desc_diag.b_admit;desc_diag.last_kind=b.kind;desc_diag.last_dom=b.root_domain;desc_diag.last_life=b.lifetime;}
+            else if(std::memcmp(b.lens,ref.lens,sizeof b.lens))++desc_diag.b_lens;
+            else if(std::memcmp(b.camera,ref.camera,sizeof b.camera))++desc_diag.b_camera;
+            else if(std::memcmp(b.projection,ref.projection,sizeof b.projection))++desc_diag.b_proj;
+        }
         if(!admitted_source(b,own_pose) ||
             std::memcmp(b.lens,ref.lens,sizeof b.lens) ||
             std::memcmp(b.camera,ref.camera,sizeof b.camera) || std::memcmp(b.projection,ref.projection,sizeof b.projection))continue;
@@ -850,7 +859,69 @@ bool fast_pair_matches(const FastPair& p,const Frame& o,const Frame& n) {
     return p.valid && p.old_frame==&o && p.new_frame==&n && p.old_serial==o.serial && p.new_serial==n.serial &&
         p.old_epoch==o.epoch && p.new_epoch==n.epoch && p.old_batches==o.batches.size() && p.new_batches==n.batches.size();
 }
+// diag (PSX_X_DIAG_DESC=<lo>-<hi>, hex descriptor range; OFF unless set): pairing outcome of the vertex slots whose
+// batch descriptor is in the range, per 5 s: [diag-desc] slots paired no_old(lifetime/asset/instance/other differ)
+// native not_ok, plus at most 2 lines/s describing one unpaired slot (new key vs the old key of the same descriptor+vertex).
+void desc_diag_init() {
+    static bool done=false;if(done)return;done=true;
+    const char* v=std::getenv("PSX_X_DIAG_DESC");
+    if(v && std::sscanf(v,"%x-%x",&desc_diag.lo,&desc_diag.hi)==2)desc_diag.on=true;
+    std::fprintf(stderr,"[diag-desc] PSX_X_DIAG_DESC %s %08X-%08X (diag)%c",desc_diag.on?"ON":"OFF",desc_diag.lo,desc_diag.hi,10);
+}
+void desc_diag_slot(const FastFrame& of,const FastFrame& nf,size_t slot,bool ok,bool native,bool paired) {
+    DescDiag& d=desc_diag;const Batch& b=*nf.refs[slot].batch;
+    if(b.descriptor<d.lo || b.descriptor>d.hi)return;
+    ++d.slots;auto& pd=d.per[b.descriptor].v;++pd[0];
+    if(!ok) {++d.not_ok;return;}
+    if(native)++pd[4];else if(!paired)++pd[1];
+    if(native) {++d.native;return;}
+    if(paired) {++d.paired;return;}
+    ++d.no_old;
+    const VertexKey& key=nf.keys[slot];const VertexRef* best=nullptr;
+    for(size_t j=0;j<of.keys.size();++j)
+        if(std::get<1>(of.keys[j])==std::get<1>(key) && std::get<4>(of.keys[j])==std::get<4>(key) && std::get<5>(of.keys[j])==std::get<5>(key)) {best=&of.refs[j];break;}
+    if(!best) {++d.d_other;return;}
+    const Batch& o=*best->batch;
+    if(o.lifetime!=b.lifetime)++d.d_life;else if(o.asset!=b.asset)++d.d_asset;else if(o.instance!=b.instance)++d.d_inst;else ++d.d_other;
+    const uint64_t now=SDL_GetTicks();
+    if(now-d.line>=500) {d.line=now;
+        std::fprintf(stderr,"[diag-desc] t=%.3fs unpaired desc=%08X vtx=%u new(life=%llX asset=%08X inst=%u bone=%u dom=%u) old(life=%llX asset=%08X inst=%u bone=%u dom=%u)%c",
+            now/1000.0,b.descriptor,std::get<4>(key),(unsigned long long)b.lifetime,b.asset,b.instance,b.bone,b.root_domain,
+            (unsigned long long)o.lifetime,o.asset,o.instance,o.bone,o.root_domain,10);}
+}
+void desc_diag_jump(const Batch& b,const PsxPresentationObject& n,const PsxPresentationVertex& nv,const PsxPresentationObject& o,const PsxPresentationVertex& ov) {
+    DescDiag& d=desc_diag;if(b.descriptor<d.lo || b.descriptor>d.hi)return;
+    double wn[3],wo[3];
+    if(!psx_presentation_pose_point(&n.pose,nv.position,0,wn) || !psx_presentation_pose_point(&o.pose,ov.position,0,wo))return;
+    const double dist=std::sqrt((wn[0]-wo[0])*(wn[0]-wo[0])+(wn[1]-wo[1])*(wn[1]-wo[1])+(wn[2]-wo[2])*(wn[2]-wo[2]));
+    double dot=0;for(unsigned i=0;i<4;++i)dot+=n.pose.rotation[i]*o.pose.rotation[i];
+    const double turn=2*std::acos(std::min(1.0,std::abs(dot)))*57.29578;
+    ++d.jn;d.jsum+=dist;if(dist>d.jmax)d.jmax=dist;auto& pd=d.per[b.descriptor].v;if(dist>256) {++d.jfar;++pd[2];}if(turn>d.tmax)d.tmax=turn;if(turn>90) {++d.tbig;++pd[3];}
+    if(dist>256) {const uint64_t now=SDL_GetTicks();if(now-d.jline>=250) {d.jline=now;
+        std::fprintf(stderr,"[diag-desc] t=%.3fs jump %.0f units desc=%08X inst=%u life=%llX old_world=(%.0f,%.0f,%.0f) new_world=(%.0f,%.0f,%.0f) turn=%.1f%c",now/1000.0,dist,b.descriptor,b.instance,
+            (unsigned long long)b.lifetime,wo[0],wo[1],wo[2],wn[0],wn[1],wn[2],turn,10);}}
+}
+void desc_diag_report() {
+    DescDiag& d=desc_diag;const uint64_t now=SDL_GetTicks();if(!d.win)d.win=now;
+    if(now-d.win<5000)return;d.win=now;
+    std::fprintf(stderr,"[diag-desc] t=%.1fs slots=%llu paired=%llu no_old=%llu (lifetime %llu asset %llu instance %llu other %llu) native=%llu not_ok=%llu%c",now/1000.0,
+        (unsigned long long)d.slots,(unsigned long long)d.paired,(unsigned long long)d.no_old,(unsigned long long)d.d_life,(unsigned long long)d.d_asset,
+        (unsigned long long)d.d_inst,(unsigned long long)d.d_other,(unsigned long long)d.native,(unsigned long long)d.not_ok,10);
+    std::fprintf(stderr,"[diag-desc] t=%.1fs batches=%llu not_admitted=%llu (last kind=%u dom=%u life=%llX) lens=%llu camera=%llu projection=%llu%c",now/1000.0,
+        (unsigned long long)d.batches,(unsigned long long)d.b_admit,d.last_kind,d.last_dom,(unsigned long long)d.last_life,
+        (unsigned long long)d.b_lens,(unsigned long long)d.b_camera,(unsigned long long)d.b_proj,10);
+    std::fprintf(stderr,"[diag-desc] t=%.1fs paired vertex world step: n=%llu mean=%.1f max=%.1f >256=%llu | pose turn max=%.1f deg >90=%llu%c",now/1000.0,
+        (unsigned long long)d.jn,d.jn?d.jsum/d.jn:0.0,d.jmax,(unsigned long long)d.jfar,d.tmax,(unsigned long long)d.tbig,10);
+    {std::fprintf(stderr,"[diag-desc] t=%.1fs per desc slots/no_old/far/turn90/native:",now/1000.0);
+     for(const auto& e:d.per)std::fprintf(stderr," %08X:%llu/%llu/%llu/%llu/%llu",e.first,(unsigned long long)e.second.v[0],(unsigned long long)e.second.v[1],
+         (unsigned long long)e.second.v[2],(unsigned long long)e.second.v[3],(unsigned long long)e.second.v[4]);
+     std::fprintf(stderr,"%c",10);d.per.clear();}
+    d.jn=d.jfar=d.tbig=0;d.jsum=d.jmax=d.tmax=0;
+    d.batches=d.b_admit=d.b_lens=d.b_camera=d.b_proj=0;
+    d.slots=d.paired=d.no_old=d.d_life=d.d_asset=d.d_inst=d.d_other=d.native=d.not_ok=0;
+}
 void fast_pair_build(FastPair& p,const Frame& old_frame,const Frame& new_frame) {
+    desc_diag_init();
     p.valid=true;p.old_frame=&old_frame;p.new_frame=&new_frame;p.old_serial=old_frame.serial;p.new_serial=new_frame.serial;
     p.old_epoch=old_frame.epoch;p.new_epoch=new_frame.epoch;p.old_batches=old_frame.batches.size();p.new_batches=new_frame.batches.size();
     p.error=nullptr;p.have_linear=false;p.reproject_ok=false;p.b=nullptr;p.frame=nullptr;p.objects=0;p.identity.clear();
@@ -913,13 +984,14 @@ void fast_pair_build(FastPair& p,const Frame& old_frame,const Frame& new_frame) 
     uint32_t next=1;size_t j=0;
     for(size_t slot=0;slot<nf.keys.size();++slot) {
         const FastObject& made=nf.objects[slot];
-        if(!made.ok)continue;
+        if(!made.ok) {if(desc_diag.on)desc_diag_slot(of,nf,slot,false,false,false);continue;}
         PsxPresentationObject object=made.object;object.identity=next;
         PsxPresentationVertex vertices[3]={made.vertex,made.vertex,made.vertex};object.vertices=vertices;
         if(!psx_presentation_scene_append(new_scene,&object))return fail("new source object ingestion failed");
         p.identity[slot]=next++;
         const VertexKey& key=nf.keys[slot];
         while(j<of.keys.size() && of.keys[j]<key)++j;
+        if(desc_diag.on)desc_diag_slot(of,nf,slot,true,(object.flags&PSX_PRESENTATION_NATIVE)!=0,j<of.keys.size() && !(key<of.keys[j]));
         if(j<of.keys.size() && !(key<of.keys[j]) && !(object.flags&PSX_PRESENTATION_NATIVE)) {
             bool ok;
             if(old_cached) {
@@ -927,11 +999,13 @@ void fast_pair_build(FastPair& p,const Frame& old_frame,const Frame& new_frame) 
                 if(ok) {object=of.objects[j].object;vertices[0]=vertices[1]=vertices[2]=of.objects[j].vertex;}
             } else ok=source_object(of.refs[j],old_camera,old_inverse,object.identity,object,vertices);
             if(ok) {
+                if(desc_diag.on)desc_diag_jump(*nf.refs[slot].batch,made.object,made.vertex,object,vertices[0]);
                 object.identity=p.identity[slot];object.vertices=vertices;
                 if(!psx_presentation_scene_append(old_scene,&object))return fail("old source object ingestion failed");
             }
         }
     }
+    if(desc_diag.on)desc_diag_report();
     if(next==1 || !psx_presentation_scene_seal(old_scene) || !psx_presentation_scene_seal(new_scene))return fail("no qualified sealed objects");
     p.objects=next-1;p.b=b;p.frame=&nf;
     p.reproject_ok=true;p.new_camera=new_camera;std::memcpy(p.new_inverse,new_inverse,sizeof p.new_inverse);
