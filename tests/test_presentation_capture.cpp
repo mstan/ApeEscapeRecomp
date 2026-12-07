@@ -6,6 +6,7 @@
 #include "gpu.h"
 #include "presentation_gpu.h"
 #include "gte_presentation.h"
+#include "live_commands.h"
 #include <array>
 #include <algorithm>
 #include <cassert>
@@ -60,11 +61,19 @@ void call(uint32_t address, CPUState& cpu) {
     assert(old_scratch==scratch);
 }
 std::string report(const char* args="") {
-    char out[4096];assert(query(args,out,sizeof out));return out;
+    char out[4096];out[0]=0;const int ok=query(args,out,sizeof out);
+    if(!ok)std::cerr<<"query failed: '"<<args<<"' -> "<<out<<std::endl; // name the failing step
+    assert(ok);return out;
 }
 }
-extern "C" int psx_mod_register_activation_plugin(const char*,PSXModActivationCallback fn) {activation=fn;return 1;}
-extern "C" int psx_mod_register_session_reset_plugin(const char*,PSXModActivationCallback fn) {session_reset=fn;return 1;}
+extern "C" int psx_mod_register_activation_plugin(const char* id,PSXModActivationCallback fn) {
+    if(!std::strcmp(id,"ape.presentation.capture"))activation=fn;return 1;}
+// Only the presenter's own reset is under test; ape.presentation.unlocked-defaults (launcher feature ->
+// env defaults) is covered by ape_unlocked_defaults_test.
+extern "C" int psx_mod_register_session_reset_plugin(const char* id,PSXModActivationCallback fn) {
+    if(!std::strcmp(id,"ape.presentation.capture"))session_reset=fn;return 1;}
+extern "C" int psx_mod_feature_active(const char*,const char*) {return 0;}
+extern "C" int psx_mod_option_value(const char*,const char*,const char*,char* out,uint32_t n) {if(out && n)out[0]=0;return 0;}
 extern "C" int psx_mod_register_savestate_plugin(const char*,PSXModActivationCallback fn) {restore=fn;return 1;}
 extern "C" int pgxp_set_source_tracking(int) {return 1;}
 extern "C" int pgxp_tag_gte_source(uint32_t index,uint32_t,uint64_t token) {assert(index<3);gte_source[index]=token;return 1;}
@@ -73,6 +82,34 @@ extern "C" int pgxp_tag_word_source(uint32_t address,uint32_t expected,uint64_t 
     assert(psx_mod_read_word(address)==expected);sources[address]=token;return 1;
 }
 extern "C" void pgxp_invalidate_all() {sources.clear();}
+// PSX_X_INTERP_WATER_BIND reads the store ring / shadow; the stub has none (the switch stays OFF here).
+extern "C" uint64_t pgxp_store_ring(const PGXPStoreRecord** ring,uint32_t* cap) {if(ring)*ring=nullptr;if(cap)*cap=0;return 0;}
+extern "C" int pgxp_debug_shadow(int,uint32_t,int*,uint32_t*,uint32_t*,int32_t*,int32_t*,uint16_t*) {return 0;}
+// Runtime services the plugin calls for log-only timing/diagnostics (not under test).
+extern "C" uint64_t SDL_GetTicks(void) {return 0;}
+extern "C" void psx_diag_frame_add_interp_ns(uint64_t) {}
+// PSX_X_INTERP_FAST live switch: the test drives it directly (VERIFY = fast result + original compare).
+static psx_live_handler interp_fast_handler=nullptr,interp_phases_handler=nullptr;
+static std::map<std::string,psx_live_handler>& scene_handler_map() {static std::map<std::string,psx_live_handler> m;return m;} // cutscene helper switches (registered during static init)
+#define scene_handlers scene_handler_map()
+extern "C" int psx_live_register(const char* key,psx_live_handler handler) {
+    if(!std::strcmp(key,"PSX_X_INTERP_FAST"))interp_fast_handler=handler;
+    if(!std::strcmp(key,"PSX_X_INTERP_PHASES"))interp_phases_handler=handler;
+    scene_handlers[key]=handler;
+    return 0;
+}
+extern "C" int psx_live_apply(const char* key,const char* value,char* msg,size_t cap) {
+    auto it=scene_handlers.find(key);if(it==scene_handlers.end())return -2;
+    char scratch[160];return it->second(value,msg?msg:scratch,msg?cap:sizeof scratch)==0 ? 0 : -1;
+}
+extern "C" int ape_presentation_phase_interpolated(uint32_t phase);
+extern "C" int ape_presentation_scene_selftest();
+extern "C" int ape_presentation_shot_selftest();
+extern "C" int ape_presentation_zoom_selftest();
+extern "C" double ape_presentation_reproject_selftest();
+extern "C" double ape_presentation_camera_ortho_selftest();
+extern "C" int ape_presentation_instance_track_selftest();
+extern "C" void ape_presentation_fast_stats(uint64_t*,uint64_t*,uint64_t*,uint64_t*);
 extern "C" void gpu_get_drawing_environment(GpuDrawingEnvironment* out) {*out={};out->area.right=383;out->area.top=fake_env_y;out->area.bottom=fake_env_y+239;out->area.offset_x=5;out->area.offset_y=fake_env_y+7;}
 extern "C" void psx_presentation_gpu_set_provider(PsxPresentationProvider fn,void* user) {provider=fn;provider_user=user;}
 extern "C" void psx_presentation_gpu_set_display_rate(PsxPresentationPrepareFn fn) {display_prepare=fn;}
@@ -202,8 +239,47 @@ static void geometry_control_contract() {
 }
 int main() {
     assert(activation && restore && session_reset && query);
+    // Every live sample below comes from the PSX_X_INTERP_FAST path, and each one
+    // is also computed by the original path and compared field by field.
+    {char msg[96];assert(interp_fast_handler && interp_fast_handler("verify",msg,sizeof msg)==0);
+     assert(interp_fast_handler("bogus",msg,sizeof msg)==-1);}
+    // PSX_X_INTERP_PHASES: OFF = original phase set {2..6}; ON adds 11/13 (fall off + respawn) only.
+    {char msg[128];assert(interp_phases_handler);
+     for(uint32_t p=0;p<256;++p)assert(ape_presentation_phase_interpolated(p)==(p>=2 && p<=6));
+     assert(interp_phases_handler("1",msg,sizeof msg)==0 && std::strstr(msg,"ON (was OFF)"));
+     for(uint32_t p=0;p<256;++p)assert(ape_presentation_phase_interpolated(p)==((p>=2 && p<=6) || p==11 || p==13));
+     assert(interp_phases_handler("x",msg,sizeof msg)==-1);
+     assert(interp_phases_handler("0",msg,sizeof msg)==0 && std::strstr(msg,"OFF (was ON)"));
+     assert(!ape_presentation_phase_interpolated(11) && !ape_presentation_phase_interpolated(13));}
+    // Cutscene switches (OFF by default): each adds only its own phases; live keys; scene-cut + empty-skip logic.
+    {char msg[160];
+     const std::pair<const char*,std::vector<uint32_t>> sets[]={{"PSX_X_INTERP_INTRO",{1,24,25}},{"PSX_X_INTERP_MENUS",{7}},
+         {"PSX_X_INTERP_TITLE",{0}},{"PSX_X_INTERP_CATCH",{8,16,18,19,20}}};
+     for(const auto& s:sets) {
+         assert(scene_handlers.count(s.first));
+         assert(scene_handlers[s.first]("1",msg,sizeof msg)==0 && std::strstr(msg,"ON (was OFF)"));
+         for(uint32_t p=0;p<256;++p) {
+             const bool want=(p>=2 && p<=6) || std::find(s.second.begin(),s.second.end(),p)!=s.second.end();
+             assert(ape_presentation_phase_interpolated(p)==int(want));
+         }
+         assert(scene_handlers[s.first]("2",msg,sizeof msg)==-1);
+         assert(scene_handlers[s.first]("0",msg,sizeof msg)==0 && std::strstr(msg,"OFF (was ON)"));
+     }
+     for(uint32_t p=0;p<256;++p)assert(ape_presentation_phase_interpolated(p)==(p>=2 && p<=6));
+     assert(scene_handlers.count("PSX_X_INTERP_SCENE_CUT") && scene_handlers.count("PSX_X_INTERP_EMPTY_SKIP"));
+     const int st=ape_presentation_scene_selftest();if(st)std::cerr<<"scene selftest check "<<st<<" failed"<<std::endl;assert(st==0);}
+    // PSX_X_INTERP_SHOT_HOLD: once a non-play shot shows a native pair it stays native until a cut/phase change.
+    {const int st=ape_presentation_shot_selftest();if(st)std::cerr<<"shot selftest check "<<st<<" failed"<<std::endl;assert(st==0);}
+    // PSX_X_INTERP_ZOOM: a 0.75 focal step pairs with the switch, blended focal, exact at 0/1; a big jump stays a cut.
+    {const int st=ape_presentation_zoom_selftest();if(st)std::cerr<<"zoom selftest check "<<st<<" failed"<<std::endl;assert(st==0);}
+    // PSX_X_INTERP_REPROJECT: native corner -> world -> camera round trip is exact (with and without view_linear).
+    {const double e=ape_presentation_reproject_selftest();assert(e>=0 && e<1e-6);}
+    // PSX_X_INTERP_CAMERA_ORTHO: the logged sheared camera is refused strictly, split into rotation + view_linear,
+    // and projects exactly like the native matrix; a 0.2 shear is refused.
+    {const double e=ape_presentation_camera_ortho_selftest();std::cerr<<"camera_ortho_selftest worst="<<e<<'\n';assert(e>=0 && e<1e-9);}
+    {const int st=ape_presentation_instance_track_selftest();if(st)std::cerr<<"instance_track selftest check "<<st<<" failed"<<std::endl;assert(st==0);}
     geometry_control_contract();
-    assert(hooks().size()==37 && hooks().at(0x80016B44).word==0xE88C0000);
+    assert(hooks().size()==45 && hooks().at(0x80016B44).word==0xE88C0000);
     assert(report().find("\"active\":0")!=std::string::npos);
     activation();
     assert(report("gpu live").find("\"live\":true")!=std::string::npos);
@@ -497,8 +573,10 @@ int main() {
     word(copy_head+12,452u|(8u<<16));
     cpu.gpr[4]=copy_head;call(0x80028CD0,cpu);
     char invalid_feedback[512];
-    assert(!query("gpu render unused.png",invalid_feedback,sizeof invalid_feedback));
-    assert(std::strstr(invalid_feedback,"in-frame texture feedback"));
+    // beca7e5: in-frame texture feedback no longer rejects the whole image; the
+    // primitive samples the texel state left by the previous update (the snapshot
+    // precedes this submission's own copies), so the render succeeds.
+    assert(query("gpu render unused.png",invalid_feedback,sizeof invalid_feedback));
     // An unsupported visible primitive rejects the complete private image;
     // it must never disappear while the supported polygons interpolate.
     const uint32_t line=ot+96;
@@ -603,20 +681,30 @@ int main() {
     // was mistaken for column-scale shear during a camera turn.
     const int16_t turned[10]={2933,0,2866,651,2887,-668,-2722,1256,2785,0};
     uint32_t view[8]={},world[8]={4096,0,4096,0,4096,40,0,500};
-    for(unsigned i=0;i<5;++i)view[i]=uint16_t(turned[i*2]) | uint32_t(uint16_t(turned[i*2+1]))<<16;
-    for(unsigned i=0;i<8;++i){word(0x800E78C0u+i*4,view[i]);word(m+i*4,world[i]);}
-    cpu.gpr[4]=0x800E78C0u;cpu.gpr[5]=m;cpu.gpr[6]=m;call(0x8002FF50,cpu);
-    for(unsigned row=0;row<3;++row) {
-        double sum=0;for(unsigned col=0;col<3;++col)sum+=double(turned[row*3+col])*int32_t(world[5+col]);
-        view[5+row]=uint32_t(int32_t(std::floor(sum/4096)));
+    // Two submissions with that basis. The first pairs with the previous
+    // (unturned) camera: 47.7 degrees in one 30 Hz update is a camera cut
+    // (beca7e5 guard: > 45 degrees), shown natively, never blended. The second
+    // pairs turned with turned: the basis itself must qualify as rigid.
+    for(unsigned pass=0;pass<2;++pass) {
+        for(unsigned i=0;i<5;++i)view[i]=uint16_t(turned[i*2]) | uint32_t(uint16_t(turned[i*2+1]))<<16;
+        for(unsigned i=0;i<8;++i){word(0x800E78C0u+i*4,view[i]);word(m+i*4,world[i]);}
+        cpu.gpr[4]=0x800E78C0u;cpu.gpr[5]=m;cpu.gpr[6]=m;call(0x8002FF50,cpu);
+        for(unsigned row=0;row<3;++row) {
+            double sum=0;for(unsigned col=0;col<3;++col)sum+=double(turned[row*3+col])*int32_t(world[5+col]);
+            view[5+row]=uint32_t(int32_t(std::floor(sum/4096)));
+        }
+        for(unsigned i=0;i<8;++i){word(m+i*4,view[i]);cpu.gte_ctrl[i]=view[i];}
+        call(0x800300A4,cpu);
+        cpu.gpr[4]=d;cpu.gpr[5]=m;cpu.gpr[6]=0x7000;call(0x800161C4,cpu);
+        cpu.gpr[3]=v;cpu.gpr[7]=0;cpu.gpr[9]=3;call(0x80016260,cpu);call(0x8001628C,cpu);
+        for(unsigned i=0;i<3;++i)sources[ot+8+i*4]=gte_source[i];
+        fake_env_y=0;cpu.gpr[4]=ot;call(0x80028CD0,cpu);
+        report("gpu pair-adjacent");
+        if(!pass) {
+            char cut[1024];assert(!query("gpu interpolate 0.5 unused.png",cut,sizeof cut));
+            assert(std::strstr(cut,"camera cut"));
+        }
     }
-    for(unsigned i=0;i<8;++i){word(m+i*4,view[i]);cpu.gte_ctrl[i]=view[i];}
-    call(0x800300A4,cpu);
-    cpu.gpr[4]=d;cpu.gpr[5]=m;cpu.gpr[6]=0x7000;call(0x800161C4,cpu);
-    cpu.gpr[3]=v;cpu.gpr[7]=0;cpu.gpr[9]=3;call(0x80016260,cpu);call(0x8001628C,cpu);
-    for(unsigned i=0;i<3;++i)sources[ot+8+i*4]=gte_source[i];
-    fake_env_y=0;cpu.gpr[4]=ot;call(0x80028CD0,cpu);
-    report("gpu pair-adjacent");
     assert(report("gpu interpolate 0.5 unused.png").find("\"paired_vertices\":3")!=std::string::npos);
     sources.erase(m); // native/untracked same-value write invalidates the witness
     cpu.gpr[4]=d;cpu.gpr[5]=m;cpu.gpr[6]=0x7000;call(0x800161C4,cpu);
@@ -754,5 +842,10 @@ int main() {
     assert(report().find("\"last_rejected\":1")!=std::string::npos);
     session_reset();assert(report().find("\"active\":0")!=std::string::npos);
     assert(!gpu_refs);
+    {
+        uint64_t compares=0,mismatches=0,builds=0,reuses=0;ape_presentation_fast_stats(&compares,&mismatches,&builds,&reuses);
+        std::cout<<"PSX_X_INTERP_FAST verify: compares="<<compares<<" mismatches="<<mismatches<<" pair builds="<<builds<<" alpha reuses="<<reuses<<std::endl;
+        assert(compares>0 && reuses>0 && mismatches==0);
+    }
     std::cout<<"Ape explicit projection capture: read-only, distinct instances, packet lineage, bounded lists, reset PASS\n";
 }
