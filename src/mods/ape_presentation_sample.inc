@@ -1147,6 +1147,20 @@ namespace {
 // Read-only: copies nothing out of the frame but counts; changes no sampled value.
 namespace {
 int playtest_command(const char* args,char* reply,int cap) {
+    if(args && !std::strcmp(args,"env")) {
+        // Draw areas/offsets/phase of the two newest published frames (the "display binding" check input).
+        std::lock_guard<std::mutex> lock(published_mutex);
+        const Frame* f[2]={previous_gpu_frame.get(),published.get()};int n=0;
+        n+=std::snprintf(reply+n,size_t(cap-n),"{\"frames\":[");
+        for(unsigned i=0;i<2 && n<cap;++i) {
+            if(!f[i]){n+=std::snprintf(reply+n,size_t(cap-n),"%snull",i?",":"");continue;}
+            const auto& a=f[i]->environment.area;
+            n+=std::snprintf(reply+n,size_t(cap-n),"%s{\"serial\":%llu,\"phase\":%u,\"area\":[%d,%d,%d,%d],\"offset\":[%d,%d],\"packets\":%zu}",i?",":"",
+                (unsigned long long)f[i]->serial,f[i]->phase,int(a.left),int(a.top),int(a.right),int(a.bottom),int(a.offset_x),int(a.offset_y),f[i]->packets.size());
+        }
+        if(n<cap)std::snprintf(reply+n,size_t(cap-n),"]}");
+        return 0;
+    }
     if(!args || std::strncmp(args,"unknown ",8)) {std::snprintf(reply,size_t(cap),"{\"error\":\"usage: unknown <path>\"}");return 0;}
     struct Group {unsigned op=0,texpage=0,clut=0,n=0,tokens=0,live_tokens=0,words=0,depth=0,synthetic=0;int x0=1<<20,y0=1<<20,x1=-(1<<20),y1=-(1<<20);double area=0;uint32_t addr[4]{};};
     std::map<std::tuple<unsigned,unsigned,unsigned>,Group> groups;
