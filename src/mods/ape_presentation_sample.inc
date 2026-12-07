@@ -3158,3 +3158,71 @@ struct GadgetInit {GadgetInit() {
     const char* d=std::getenv("PSX_X_GADGET_DIAG");gadget_diag_on=d && *d=='1';
     if(gadget_diag_on.load()){psx_mod_register_command("ape.gadget",gadget_command);trail_capture_diag=true;}
 }} gadget_init;
+// ---- Unlocked Frames defaults from the launcher feature (ape_unlocked_defaults.h) ----
+// Geometry Interpolation ON (mods/state.toml) -> the 36 smoothness switches default ON and the
+// feature's frame_rate option picks the Vulkan present rate; a switch already set in the
+// environment keeps its value. Runs from the session-reset callback, which the framework calls
+// for every registered plugin at the start of each plugin activation round (and the activation
+// callback, same function, idempotent): the plan is
+// committed by then and nothing read lazily (Vulkan, audio bridge) has started yet. Switches
+// read at static init (INTERP_*) are pushed through their live key; LINES/WATER_BIND have none.
+// Applied once per process: changing the feature or rate takes effect on the next start.
+#include "ape_unlocked_defaults.h"
+extern "C" int psx_live_apply(const char* key,const char* value,char* msg,size_t msg_cap);
+namespace unlocked_defaults {
+constexpr const char* Package="ape.enhancement.geometry-interpolation";
+constexpr const char* Feature="geometry-interpolation";
+bool applied=false;int logged=-1; // logged: last feature state printed (-1 none)
+void set_env(const char* key,const char* value) {
+#ifdef _WIN32
+    _putenv_s(key,value);
+#else
+    setenv(key,value,1);
+#endif
+}
+void session_start() {
+    const bool on=psx_mod_feature_active(Package,Feature)!=0;
+    if(applied || (!on && logged==0))return;
+    if(!on) {
+        std::fprintf(stderr,"[unlocked-mod] Geometry Interpolation feature OFF: no Unlocked Frames switches from the mod (0 from mod, env only)\n");
+        std::fflush(stderr);logged=0;return;
+    }
+    char value[32]="";
+    const bool chosen=psx_mod_option_value(Package,Feature,"frame_rate",value,sizeof value)!=0;
+    const ape_unlocked::Rate rate=ape_unlocked::parse_rate(chosen ? value : nullptr);
+    const ape_unlocked::Plan plan=ape_unlocked::make_plan(true,rate,[](const char* k) {return std::getenv(k);});
+    int live_missing=0,live_pushed=0;
+    for(int i=0;i<plan.count;++i) {
+        const ape_unlocked::Entry& e=plan.entries[i];
+        if(e.from_env)continue;
+        set_env(e.key,e.value);
+        if(!e.static_init)continue;
+        if(!std::strcmp(e.key,"PSX_X_INTERP_LINES")) {interp_lines=true;continue;}
+        if(!std::strcmp(e.key,"PSX_X_INTERP_WATER_BIND")) {interp_water_bind=true;continue;}
+        if(psx_live_apply(e.key,e.value,nullptr,0)==0)++live_pushed;
+        else {
+            ++live_missing;std::fprintf(stderr,"[unlocked-mod] WARNING: %s has no live key: stays at its boot value\n",e.key);
+        }
+    }
+    char env_keys[1024]="";size_t env_len=0;
+    for(int i=0;i<plan.count;++i)if(plan.entries[i].from_env && env_len<sizeof env_keys) {
+        const char* v=std::getenv(plan.entries[i].key);
+        const int n=std::snprintf(env_keys+env_len,sizeof env_keys-env_len,"%s%s=%s",env_len?" ":"",plan.entries[i].key,v?v:"");
+        if(n>0)env_len+=size_t(n);
+    }
+    std::fprintf(stderr,"[unlocked-mod] Geometry Interpolation feature ON, frame rate %s%s (%s): %d switches from mod (%d set through live keys), %d from env%s%s%s\n",
+        ape_unlocked::rate_name(rate),chosen?"":" (option unset: default)",
+        rate==ape_unlocked::Rate::Sixty ? "60 FPS, no unlocked present thread" :
+        rate==ape_unlocked::Rate::Half ? "PSX_X_VK_UNLOCKED_THREAD=1 DIV=2" : "PSX_X_VK_UNLOCKED_THREAD=1 DIV=1",
+        plan.from_mod,live_pushed,plan.from_env,env_keys[0]?" [env wins: ":"",env_keys,env_keys[0]?"]":"");
+    if(live_missing)std::fprintf(stderr,"[unlocked-mod] %d static switch(es) could not be pushed live\n",live_missing);
+    std::fflush(stderr);
+    applied=true;logged=1;
+}
+} // namespace unlocked_defaults
+// Declared as its own [[plugin]] of the feature (manifest). Activation = the feature is ON; the session
+// reset runs for every registered plugin first, which is where an OFF feature gets its log line.
+PSX_MOD_CONSTRUCTOR(ape_register_unlocked_defaults) {
+    psx_mod_register_activation_plugin("ape.presentation.unlocked-defaults",unlocked_defaults::session_start);
+    psx_mod_register_session_reset_plugin("ape.presentation.unlocked-defaults",unlocked_defaults::session_start);
+}
