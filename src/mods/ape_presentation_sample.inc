@@ -1537,8 +1537,245 @@ uint64_t interp_fast_total[3]{}; // compares, builds, reuses since boot (the win
 // Entry point used by every caller. The fast path serves only the live pair (the published frames),
 // read like prepare_display_sample reads them: on the GL owner, or by a debug command that holds
 // GL ownership and published_mutex. Debug commands on copied frames take the original path.
-void gadget_diag(const Frame& old_frame,const Frame& new_frame,const GeometrySamples& result,bool ok); // diag, end of file
+// ---- PSX_X_INTERP_SHOT_HOLD (helper cutscene2, session 20261207-s5; OFF by default; live key) -------------
+// Outside play a "shot" (same phase, no camera cut) could alternate between interpolated pairs and pairs that
+// fall back to the native frame (opening: "unknown geometry failure" = nothing paired, display binding/pair
+// gaps): the image flips between the high-res geometry render and the native frame several times per second.
+// ON: in every phase except play (3/4/5), once a shot that has shown interpolated pairs shows a native pair (any
+// refusal, or a pair the guards dropped before sampling), every later pair of that shot is native too, until the next shot boundary
+// (phase change, camera cut, title reset). Optional recovery: PSX_X_INTERP_SHOT_HOLD_RECOVER=n (default 0 =
+// never) re-enables interpolation after n consecutive good pairs (one switch, not flicker).
+// The verdict is made once per pair (first sample, the emulation thread's midpoint) and reused for every
+// other alpha of that pair (display-rate samples), so a pair is wholly interpolated or wholly native.
+// [interp-shot] 5 s line (always counted, applied only when ON): per phase pairs, raw ok, shown, held, and
+// "flips" = shown native<->interpolated changes inside a shot (not at a cut/phase change) = visible flicker.
+extern "C" int psx_live_register(const char* key,int (*handler)(const char* value,char* msg,size_t msg_cap));
+std::atomic<bool> interp_shot_hold{false};
+std::atomic<uint32_t> interp_shot_recover{0};
+std::atomic<uint64_t> sprite_guarded{0}; // PSX_X_INTERP_SPRITE_GUARD refusals (below)
+struct ShotState {
+    uint64_t epoch=0,last_serial=0;uint32_t last_phase=~0u;
+    bool held=false,last_shown=false,have=false,last_cut=false,shown_in_shot=false;uint32_t ok_run=0;
+    uint64_t verdict_serial=0;bool verdict_shown=false;
+};
+ShotState shot_state;
+struct ShotStats {uint32_t pairs=0,raw_ok=0,shown=0,held=0,flips=0,gaps=0,cuts=0;};
+ShotStats shot_stats[64];
+inline bool shot_play_phase(uint32_t phase) {return phase==3 || phase==4 || phase==5;}
+// Pure decision (unit-tested): returns whether pair (old_serial -> new_serial) is shown interpolated.
+// raw_ok = the pair sampled with something paired; cut = refused as a camera cut (shot boundary itself).
+bool shot_decide(ShotState& st,bool hold_on,uint32_t recover,uint64_t epoch,uint64_t old_serial,uint64_t new_serial,
+                 uint32_t old_phase,uint32_t new_phase,bool raw_ok,bool cut) {
+    ShotStats& ss=shot_stats[new_phase&63];++ss.pairs;if(raw_ok)++ss.raw_ok;if(cut)++ss.cuts;
+    const bool boundary=epoch!=st.epoch || old_phase!=new_phase || new_phase!=st.last_phase || cut;
+    const bool gap=st.have && !boundary && st.last_serial!=old_serial; // pairs in between were native (early refusal)
+    if(gap)++ss.gaps;
+    if(boundary || shot_play_phase(new_phase)) {st.held=false;st.ok_run=0;}
+    if(boundary)st.shown_in_shot=false;
+    // a native pair only holds the shot once it has shown interpolated pairs (a shot that starts native and then
+    // turns interpolated switches once, at its start; no flicker)
+    if((gap || (!raw_ok && !cut)) && !shot_play_phase(new_phase) && st.shown_in_shot) {st.held=true;st.ok_run=0;}
+    if(raw_ok) {++st.ok_run;if(st.held && recover && st.ok_run>recover)st.held=false;}
+    const bool shown=raw_ok && !(hold_on && st.held);
+    if(!shown && raw_ok)++ss.held;
+    if(shown) {++ss.shown;st.shown_in_shot=true;}
+    // flicker: a change of the shown state inside a shot; a gap counts as native shown in between
+    if(st.have && !boundary && !st.last_cut) { // the pair right after a cut starts the new shot
+        if(gap) ss.flips+=(st.last_shown?1:0)+(shown?1:0);
+        else if(shown!=st.last_shown) ++ss.flips;
+    }
+    st.epoch=epoch;st.last_serial=new_serial;st.last_phase=new_phase;st.last_shown=shown;st.have=true;st.last_cut=cut;
+    return shown;
+}
+void shot_report() {
+    static uint64_t win_ms=0;const uint64_t now_ms=SDL_GetTicks();
+    if(!win_ms)win_ms=now_ms;
+    if(now_ms-win_ms<5000)return;
+    win_ms=now_ms;bool any=false;
+    for(unsigned ph=0;ph<64;++ph) {
+        ShotStats& ss=shot_stats[ph];if(!ss.pairs)continue;
+        if(!any)std::fprintf(stderr,"[interp-shot] t=%.1fs hold=%s sprite_guarded=%llu",now_ms/1000.0,interp_shot_hold.load()?"ON":"OFF",(unsigned long long)sprite_guarded.exchange(0));
+        any=true;
+        std::fprintf(stderr," | ph%u pairs=%u ok=%u shown=%u held=%u gaps=%u cuts=%u flips=%u",ph,ss.pairs,ss.raw_ok,ss.shown,ss.held,ss.gaps,ss.cuts,ss.flips);
+        ss=ShotStats{};
+    }
+    if(any) {std::fputc('\n',stderr);std::fflush(stderr);}
+}
+// Fraction of the frame's draw area that its own display list paints (coarse 24x15 grid of cell centres; polygons,
+// rectangles, fills and in-list VRAM writes count). A frame that paints much less than its area relies on pixels
+// left in the buffer from earlier frames or written outside the list (title screen sky every other frame, pause
+// menu and doorway iris over the frozen image): the interpolated image (cleared, list redrawn) lacks them.
+double frame_list_coverage(const Frame& f) {
+    const GpuDrawArea& a0=f.environment.area;
+    const int L=int(a0.left),T=int(a0.top),W=int(a0.right)-L+1,H=int(a0.bottom)-T+1;
+    if(W<=0 || H<=0)return 1.0;
+    constexpr int GX=24,GY=15;bool cell[GY][GX]{};
+    int ox=a0.offset_x,oy=a0.offset_y;
+    const auto cx=[&](int i){return L+(2*i+1)*W/(2*GX);};const auto cy=[&](int j){return T+(2*j+1)*H/(2*GY);};
+    const auto mark_rect=[&](int x0,int y0,int x1,int y1) { // absolute, inclusive-exclusive
+        for(int j=0;j<GY;++j){const int y=cy(j);if(y<y0||y>=y1)continue;for(int i=0;i<GX;++i){const int x=cx(i);if(x>=x0&&x<x1)cell[j][i]=true;}}};
+    const auto mark_tri=[&](const int* x,const int* y) {
+        const double area=double(x[1]-x[0])*(y[2]-y[0])-double(x[2]-x[0])*(y[1]-y[0]);
+        if(area==0)return;
+        const int minx=std::min({x[0],x[1],x[2]}),maxx=std::max({x[0],x[1],x[2]}),miny=std::min({y[0],y[1],y[2]}),maxy=std::max({y[0],y[1],y[2]});
+        for(int j=0;j<GY;++j){const int py=cy(j);if(py<miny||py>maxy)continue;
+            for(int i=0;i<GX;++i){const int px=cx(i);if(px<minx||px>maxx||cell[j][i])continue;
+                double e[3];for(int k=0;k<3;++k){const int k1=(k+1)%3;e[k]=double(x[k1]-x[k])*(py-y[k])-double(y[k1]-y[k])*(px-x[k]);}
+                if((e[0]>=0&&e[1]>=0&&e[2]>=0)||(e[0]<=0&&e[1]<=0&&e[2]<=0))cell[j][i]=true;}}};
+    for(const Packet& p:f.packets) {
+        const uint32_t* w=f.commands.data()+p.first;const unsigned op=w[0]>>24;
+        if(op==0xE5){ox=(int(w[0]&2047)^1024)-1024;oy=(int((w[0]>>11)&2047)^1024)-1024;continue;}
+        if(op==0x02 && p.words>=3){const int x=int(w[1]&0x3F0),y=int((w[1]>>16)&0x1FF),ww=int(((w[2]&0x3FF)+15)&~15),hh=int((w[2]>>16)&0x1FF);
+            mark_rect(x,y,x+ww,y+hh);continue;}
+        if((op==0x80 || op==0xA0) && p.words>=3){const unsigned d=op==0x80?2:1,s=op==0x80?3:2;if(p.words<=s)continue;
+            const int x=int(w[d]&1023),y=int((w[d]>>16)&511),ww=int(w[s]&0xFFFF),hh=int(w[s]>>16);mark_rect(x,y,x+ww,y+hh);continue;}
+        if((op&0xE0u)==0x20u){const unsigned n=(op&8)?4:3,stride=1+((op&4)?1u:0u)+((op&16)?1u:0u);
+            if(p.words<1+(n-1)*stride+1)continue;
+            int x[4],y[4];for(unsigned i=0;i<n;++i){const uint32_t xy=w[1+i*stride];x[i]=((int(xy&2047)^1024)-1024)+ox;y[i]=((int((xy>>16)&2047)^1024)-1024)+oy;}
+            mark_tri(x,y);if(n==4){const int x2[3]={x[1],x[2],x[3]},y2[3]={y[1],y[2],y[3]};mark_tri(x2,y2);}continue;}
+        if((op&0xE0u)==0x60u){const bool tex=(op&4)!=0;const unsigned size=(op>>3)&3;const unsigned fixed[4]={0,1,8,16};
+            if(p.words<2)continue;const uint32_t wh=size?0:(p.words>(tex?3u:2u)?w[tex?3:2]:0);
+            const int ww=size?int(fixed[size]):int(tex?(wh&1023):std::min(wh&65535u,1023u)),hh=size?int(fixed[size]):int(tex?((wh>>16)&511):std::min(wh>>16,511u));
+            const int x=((int(w[1]&2047)^1024)-1024)+ox,y=((int((w[1]>>16)&2047)^1024)-1024)+oy;mark_rect(x,y,x+ww,y+hh);continue;}
+    }
+    int n=0;for(auto& r:cell)for(bool c:r)n+=c;
+    return double(n)/double(GX*GY);
+}
+// diag: textured primitives of f whose texture page overlaps the given VRAM rectangle (a frame buffer).
+unsigned frame_fb_textures(const Frame& f,const GpuDrawArea& fb) {
+    unsigned n=0;uint32_t mode=f.environment.mode;
+    for(const Packet& p:f.packets) {
+        const uint32_t* w=f.commands.data()+p.first;const unsigned op=w[0]>>24;
+        if(op==0xE1){mode=w[0];continue;}
+        unsigned page=~0u;
+        if((op&0xE0u)==0x20u && (op&4)){const unsigned stride=1+1u+((op&16)?1u:0u);if(p.words>2+stride)page=w[2+stride]>>16;}
+        else if((op&0xE0u)==0x60u && (op&4))page=mode&511;
+        if(page==~0u)continue;
+        const int px=int(page&15)*64,py=int((page>>4)&1)*256;
+        if(px<int(fb.right)+1 && px+256>int(fb.left) && py<int(fb.bottom)+1 && py+256>int(fb.top))++n;
+    }
+    return n;
+}
+// PSX_X_INTERP_SPRITE_GUARD (helper cutscene2; OFF by default; live key): outside play, a pair whose newer frame
+// draws a large textured sprite (GP0 0x64-0x67, >= 256x64) that starts above its draw area is refused. Measured on
+// the title screen (LOAD GAME / NEW GAME): the sky strip is such a sprite (384x128 at y=-115, 13 rows visible);
+// the interpolated image showed it only for the frames drawn into the lower buffer (area 0,256) and black for the
+// upper one (area 0,0), so the sky flashed black/blue at 15 Hz (dump t_crop: top rows mean 0 vs 157 by crop_y).
+// Root cause in the geometry path not found; with SHOT_HOLD the whole title screen then stays native (clean).
+std::atomic<bool> interp_sprite_guard{false};
+bool frame_offtop_sprite(const Frame& f) {
+    GpuDrawArea area=f.environment.area;int oy=area.offset_y;
+    for(const Packet& p:f.packets) {
+        const uint32_t* w=f.commands.data()+p.first;const unsigned op=w[0]>>24;
+        if(op==0xE3){area.top=(w[0]>>10)&511;continue;}
+        if(op==0xE5){oy=(int((w[0]>>11)&2047)^1024)-1024;continue;}
+        if((op&0xFCu)!=0x64u || p.words<4)continue;          // textured variable-size rectangle
+        const unsigned width=w[3]&1023,height=(w[3]>>16)&511;
+        const int y=((int((w[1]>>16)&2047)^1024)-1024)+oy;
+        if(width>=256 && height>=64 && y<int(area.top))return true;
+    }
+    return false;
+}
+bool geometry_samples_unheld(const Frame& old_frame,const Frame& new_frame,double alpha,GeometrySamples& result);
 bool geometry_samples(const Frame& old_frame,const Frame& new_frame,double alpha,GeometrySamples& result) {
+    // A pair already judged held is refused without building its geometry again (the UT sampler asks for every
+    // sample of the pair; measured S cpu 1288 vs 312 Mcyc/s in the held fly-in window before this).
+    if(interp_shot_hold.load(std::memory_order_relaxed) && &new_frame==published.get() && &old_frame==previous_gpu_frame.get() &&
+        shot_state.verdict_serial==new_frame.serial+1 && shot_state.epoch==new_frame.epoch && shot_state.held && !shot_state.verdict_shown) {
+        result.paired=0;result.error="shot held native";return false;
+    }
+    bool ok=geometry_samples_unheld(old_frame,new_frame,alpha,result);
+    // Only the live pair carries shot state (debug commands on copied frames are not judged).
+    if(&new_frame!=published.get() || &old_frame!=previous_gpu_frame.get())return ok;
+    if(ok && interp_sprite_guard.load(std::memory_order_relaxed) && !shot_play_phase(new_frame.phase) && frame_offtop_sprite(new_frame)) {
+        ++sprite_guarded;result.error="large sprite above the draw area";result.paired=0;ok=false;
+    }
+    ShotState& st=shot_state;
+    if(st.verdict_serial!=new_frame.serial+1 || st.epoch!=new_frame.epoch) {
+        shot_report();
+        const bool raw_ok=ok && result.paired;
+        const bool cut=!ok && result.error && (!std::strcmp(result.error,"scene camera cut") || !std::strcmp(result.error,"camera cut"));
+        st.verdict_shown=shot_decide(st,interp_shot_hold.load(std::memory_order_relaxed),interp_shot_recover.load(std::memory_order_relaxed),
+            new_frame.epoch,old_frame.serial,new_frame.serial,old_frame.phase,new_frame.phase,raw_ok,cut);
+        st.verdict_serial=new_frame.serial+1;
+        static const bool shot_diag=[]{const char* d=std::getenv("PSX_X_INTERP_SHOT_DIAG");return d && *d=='1';}();
+        if(shot_diag)std::fprintf(stderr,"[shot] t=%.3fs s=%llu ph=%u/%u cov=%.3f area=%u,%u fbtex=%u/%u pk=%zu ok=%d paired=%u shown=%d held=%d err=%s\n",SDL_GetTicks()/1000.0,
+            (unsigned long long)new_frame.serial,old_frame.phase,new_frame.phase,frame_list_coverage(new_frame),new_frame.environment.area.left,new_frame.environment.area.top,
+            frame_fb_textures(new_frame,old_frame.environment.area),frame_fb_textures(new_frame,new_frame.environment.area),new_frame.packets.size(),int(ok),result.paired,int(st.verdict_shown),int(st.held),ok?"-":result.error);
+        static const char* shot_dump=std::getenv("PSX_X_INTERP_SHOT_DUMP"); // diag: dir; dumps the frame lists once at SHOT_DUMP_AT s
+        static const double shot_dump_at=[]{const char* d=std::getenv("PSX_X_INTERP_SHOT_DUMP_AT");return d?std::atof(d):0.0;}();
+        static int shot_dumped=0;
+        if(shot_dump && shot_dumped<4 && SDL_GetTicks()/1000.0>=shot_dump_at) {
+            char path[512];std::snprintf(path,sizeof path,"%s/list_%llu.txt",shot_dump,(unsigned long long)new_frame.serial);
+            if(FILE* o=std::fopen(path,"w")) {
+                const auto& ar=new_frame.environment.area;
+                std::fprintf(o,"serial %llu area %u,%u-%u,%u off %d,%d mode %08x packets %zu\n",(unsigned long long)new_frame.serial,ar.left,ar.top,ar.right,ar.bottom,ar.offset_x,ar.offset_y,new_frame.environment.mode,new_frame.packets.size());
+                for(const Packet& pk:new_frame.packets) {
+                    const uint32_t* w=new_frame.commands.data()+pk.first;
+                    std::fprintf(o,"%08x ui=%d src=%d:",pk.address,int(pk.ui),int(pk.source[0]!=0));
+                    for(unsigned i=0;i<pk.words && i<13;++i)std::fprintf(o," %08x",w[i]);
+                    std::fputc('\n',o);
+                }
+                std::fclose(o);
+            }
+            ++shot_dumped;
+        }
+        if(shot_diag && !result.paired) {
+            // why nothing paired: key components that differ between the frames
+            std::unordered_set<uint64_t> lo,ln,dlo,dln;unsigned zo=0,zn=0;
+            for(const auto& b:old_frame.batches) {lo.insert(b.lifetime);dlo.insert(uint64_t(b.descriptor)<<32|b.asset);zo+=!b.lifetime;}
+            for(const auto& b:new_frame.batches) {ln.insert(b.lifetime);dln.insert(uint64_t(b.descriptor)<<32|b.asset);zn+=!b.lifetime;}
+            unsigned lc=0,dc=0;for(auto x:ln)lc+=lo.count(x);for(auto& x:dln)dc+=dlo.count(x);
+            std::fprintf(stderr,"[shot-key] s=%llu batches %zu/%zu lifetimes %zu/%zu common %u zero %u/%u desc %zu/%zu common %u constructions=%llu\n",
+                (unsigned long long)new_frame.serial,old_frame.batches.size(),new_frame.batches.size(),lo.size(),ln.size(),lc,zo,zn,
+                dlo.size(),dln.size(),dc,(unsigned long long)constructions.load());
+            const auto& oc=fast_pair.old_camera;const auto& nc=fast_pair.new_camera;
+            std::fprintf(stderr,"[shot-cam] s=%llu focal %.4f/%.4f -> %.4f/%.4f center %.3f/%.3f -> %.3f/%.3f near %.3f -> %.3f\n",
+                (unsigned long long)new_frame.serial,oc.focal_x,oc.focal_y,nc.focal_x,nc.focal_y,oc.center_x,oc.center_y,nc.center_x,nc.center_y,oc.near_z,nc.near_z);
+        }
+    }
+    if(ok && result.paired && !st.verdict_shown) {result.error="shot held native";return false;}
+    return ok;
+}
+// PSX_X_INTERP_ZOOM (helper cutscene2; OFF by default; live key): the framework refused every pair whose camera
+// projection changed at all ("projection changes are discontinuities"). The opening's first shot zooms slowly
+// (focal +0.75 every 2-3 frames: 259.50 -> 260.25 -> 261.00 ...), so every 2nd-3rd pair had nothing paired
+// ("unknown geometry failure") and the image flipped between interpolated and native ~12 times a second. ON:
+// a small projection change (focal <= 10 %, centre <= 4 px, near <= 10 %) is blended (presentation_scene.c);
+// measured: slow zoom 0.3 %/pair, the opening's fast zoom-out at ~71 s 3.4 %/pair.
+struct ZoomInit {ZoomInit() {
+    const char* v=std::getenv("PSX_X_INTERP_ZOOM");psx_presentation_scene_set_zoom(v && *v && std::strcmp(v,"0")!=0);
+    std::fprintf(stderr,"[interp] PSX_X_INTERP_ZOOM %s (small camera zoom/projection changes blended instead of a native pair; live key PSX_X_INTERP_ZOOM=0|1)\n",
+        psx_presentation_scene_zoom()?"ON":"OFF");
+    std::fflush(stderr);
+    psx_live_register("PSX_X_INTERP_ZOOM",[](const char* value,char* msg,size_t cap)->int {
+        if(!value || (std::strcmp(value,"0") && std::strcmp(value,"1")))return -1;
+        const int was=psx_presentation_scene_zoom();psx_presentation_scene_set_zoom(value[0]=='1');
+        std::snprintf(msg,cap,"camera zoom blend %s (was %s)",value[0]=='1'?"ON":"OFF",was?"ON":"OFF");return 0;});
+}} zoom_init;
+struct SpriteGuardInit {SpriteGuardInit() {
+    const char* v=std::getenv("PSX_X_INTERP_SPRITE_GUARD");interp_sprite_guard=v && *v && std::strcmp(v,"0")!=0;
+    std::fprintf(stderr,"[interp] PSX_X_INTERP_SPRITE_GUARD %s (outside play a frame with a large sprite starting above its draw area is shown native; live key PSX_X_INTERP_SPRITE_GUARD=0|1)%c",
+        interp_sprite_guard.load()?"ON":"OFF",10);
+    std::fflush(stderr);
+    psx_live_register("PSX_X_INTERP_SPRITE_GUARD",[](const char* value,char* msg,size_t cap)->int {
+        if(!value || (std::strcmp(value,"0") && std::strcmp(value,"1")))return -1;
+        const bool on=value[0]=='1',was=interp_sprite_guard.exchange(on);
+        std::snprintf(msg,cap,"large off-top sprite guard %s (was %s)",on?"ON":"OFF",was?"ON":"OFF");return 0;});
+}} sprite_guard_init;
+struct ShotHoldInit {ShotHoldInit() {
+    const char* v=std::getenv("PSX_X_INTERP_SHOT_HOLD");interp_shot_hold=v && *v && std::strcmp(v,"0")!=0;
+    const char* r=std::getenv("PSX_X_INTERP_SHOT_HOLD_RECOVER");interp_shot_recover=r && *r ? uint32_t(std::max(0,std::atoi(r))) : 0u;
+    std::fprintf(stderr,"[interp] PSX_X_INTERP_SHOT_HOLD %s (outside play a shot with a native pair stays native until the next cut/phase change; recover after %u good pairs, 0 = never; live key PSX_X_INTERP_SHOT_HOLD=0|1)\n",
+        interp_shot_hold.load()?"ON":"OFF",interp_shot_recover.load());
+    std::fflush(stderr);
+    psx_live_register("PSX_X_INTERP_SHOT_HOLD",[](const char* value,char* msg,size_t cap)->int {
+        if(!value || (std::strcmp(value,"0") && std::strcmp(value,"1")))return -1;
+        const bool on=value[0]=='1',was=interp_shot_hold.exchange(on);
+        std::snprintf(msg,cap,"shot hold %s (was %s)",on?"ON":"OFF",was?"ON":"OFF");return 0;});
+}} shot_hold_init;
+void gadget_diag(const Frame& old_frame,const Frame& new_frame,const GeometrySamples& result,bool ok); // diag, end of file
+bool geometry_samples_unheld(const Frame& old_frame,const Frame& new_frame,double alpha,GeometrySamples& result) {
     report_split();
     const int mode=interp_fast_mode.load();
     const bool live_pair=mode && &new_frame==published.get() && &old_frame==previous_gpu_frame.get();
@@ -2047,6 +2284,93 @@ extern "C" int ape_presentation_scene_selftest() {
     check(!interp_skip_empty_submission(*f[4]),14);                      // OFF: kept
     empty_area_valid=false;
     interp_scene_cut_on=cut_was;interp_empty_skip=skip_was;
+    return fail;
+}
+// Test accessor (cutscene2 helper): PSX_X_INTERP_SHOT_HOLD decisions on a synthetic pair sequence.
+// Returns 0 when every expectation holds, else the number of the first failed check.
+extern "C" int ape_presentation_shot_selftest() {
+    int fail=0;const auto check=[&](bool ok,int id){if(!ok && !fail)fail=id;};
+    ShotState st;uint64_t s=10;
+    const auto pair=[&](bool hold,uint32_t ph,bool ok,bool cut=false,uint32_t recover=0,uint64_t skip=0)->bool {
+        s+=skip;const bool r=shot_decide(st,hold,recover,1,s,s+1,ph,ph,ok,cut);s+=1;return r;};
+    // OFF: shown = raw outcome
+    check(pair(false,0,true) && !pair(false,0,false) && pair(false,0,true),1);
+    // ON, phase 0: ok, ok, fail -> held for the rest of the shot even when later pairs are ok
+    st=ShotState{};
+    check(pair(true,0,true) && pair(true,0,true),2);
+    check(!pair(true,0,false),3);
+    check(!pair(true,0,true) && !pair(true,0,true),4);
+    // a camera cut is a boundary: the cut pair is native, the next shot starts interpolated again
+    check(!pair(true,0,false,true),5);
+    check(pair(true,0,true),6);
+    // a gap (pairs refused before sampling) inside the shot holds it
+    check(!pair(true,0,true,false,0,1),7);
+    // phase change is a boundary
+    check(shot_decide(st,true,0,1,s,s+1,0,7,true,false),8);s+=1;
+    check(pair(true,7,true),9);
+    // play (phase 3) is never held
+    st=ShotState{};
+    check(pair(true,3,true) && !pair(true,3,false) && pair(true,3,true),10);
+    check(pair(true,3,true,false,0,1),11);
+    // recovery after n good pairs
+    st=ShotState{};
+    check(pair(true,0,true,false,2) && !pair(true,0,false,false,2),12);
+    check(!pair(true,0,true,false,2) && !pair(true,0,true,false,2),13);
+    check(pair(true,0,true,false,2),14);
+    // epoch change (title reset) is a boundary
+    st=ShotState{};pair(true,0,false);
+    check(shot_decide(st,true,0,2,s,s+1,0,0,true,false),15);
+    // a shot that starts with native pairs turns interpolated once and is not held by them
+    st=ShotState{};check(!pair(true,7,false) && !pair(true,7,false) && pair(true,7,true) && pair(true,7,true),23);
+    check(!pair(true,7,false) && !pair(true,7,true),24);   // ...but a later native pair holds it
+    // flip counting: a cut and the first pair after it are not flicker; a held pair inside the shot is one flip
+    st=ShotState{};for(auto& x:shot_stats)x=ShotStats{};
+    pair(true,0,true);pair(true,0,true);pair(true,0,false,true);pair(true,0,true);pair(true,0,true);
+    check(shot_stats[0].flips==0 && shot_stats[0].cuts==1,16);
+    pair(true,0,false);pair(true,0,true);pair(true,0,true);
+    check(shot_stats[0].flips==1 && shot_stats[0].held==2,17);
+    st=ShotState{};for(auto& x:shot_stats)x=ShotStats{};
+    pair(false,0,true);pair(false,0,false);pair(false,0,true);pair(false,0,true,false,0,1);
+    check(shot_stats[0].flips==4 && shot_stats[0].gaps==1,18);   // OFF: on, off, on, (gap = off), on
+    // PSX_X_INTERP_SPRITE_GUARD detector: the title sky sprite (384x128 at y=-115) in both buffers; a small or on-area sprite is not
+    {Frame f;f.environment.area={0,0,383,239,0,0};
+     f.commands={0x65bbbbbbu,0xff8d0000u,0x3f5840acu,0x00800180u};f.packets.resize(1);f.packets[0].first=0;f.packets[0].words=4;
+     check(frame_offtop_sprite(f),19);
+     f.environment.area={0,256,383,495,0,256};check(frame_offtop_sprite(f),20);   // y=-115+256=141 < 256
+     f.commands[1]=0x00180040u;check(!frame_offtop_sprite(f),21);                   // y=24+256 inside
+     f.commands[1]=0xff8d0000u;f.commands[3]=0x00100100u;check(!frame_offtop_sprite(f),22); // 256x16: small
+    }
+    for(auto& x:shot_stats)x=ShotStats{};
+    return fail;
+}
+// Test accessor (cutscene2 helper): PSX_X_INTERP_ZOOM on two one-triangle scenes whose focal differs by 0.75.
+// Returns 0 when every expectation holds, else the number of the first failed check. Restores the switch.
+extern "C" int ape_presentation_zoom_selftest() {
+    int fail=0;const auto check=[&](bool ok,int id){if(!ok && !fail)fail=id;};
+    const int was=psx_presentation_scene_zoom();
+    PsxPresentationCamera ca{},cb{};
+    for(auto* c:{&ca,&cb}) {c->pose.rotation[0]=1;for(auto& x:c->pose.scale)x=1;c->center_x=192;c->center_y=120;c->near_z=173;}
+    ca.focal_x=259.5;ca.focal_y=256.8;cb.focal_x=260.25;cb.focal_y=257.54;cb.near_z=173.5;
+    PsxPresentationScene* sa=psx_presentation_scene_create(1,3,1,4);PsxPresentationScene* sb=psx_presentation_scene_create(1,3,1,4);
+    PsxPresentationVertex v[3]{};v[0].position[2]=1000;v[1].position[0]=10;v[1].position[2]=1000;v[2].position[1]=10;v[2].position[2]=1000;
+    PsxPresentationObject o{};o.identity=1;o.lifetime=7;o.topology=3;o.vertices=v;o.vertex_count=3;
+    o.pose.rotation[0]=1;for(auto& x:o.pose.scale)x=1;
+    const uint32_t dummy=0;uint32_t res=0;
+    const auto build=[&](PsxPresentationScene* sc,uint64_t tick,const PsxPresentationCamera& c) {
+        return psx_presentation_scene_begin(sc,1,tick,&c) && psx_presentation_scene_resource(sc,&dummy,4,&res) &&
+            psx_presentation_scene_append(sc,&o) && psx_presentation_scene_seal(sc);};
+    check(sa && sb && build(sa,1,ca) && build(sb,2,cb),1);
+    PsxPresentationSample out[3]{};PsxPresentationCamera cam{};
+    psx_presentation_scene_set_zoom(0);
+    check(psx_presentation_scene_sample(sa,sb,.5,&cam,out,3) && !out[0].interpolated && cam.focal_x==cb.focal_x,2); // OFF: refused
+    psx_presentation_scene_set_zoom(1);
+    check(psx_presentation_scene_sample(sa,sb,.5,&cam,out,3) && out[0].interpolated,3);
+    check(std::fabs(cam.focal_x-259.875)<1e-9 && std::fabs(cam.near_z-173.25)<1e-9,4);                             // blended
+    check(psx_presentation_scene_sample(sa,sb,0,&cam,out,3) && cam.focal_x==ca.focal_x && cam.focal_y==ca.focal_y,5);  // exact ends
+    check(psx_presentation_scene_sample(sa,sb,1,&cam,out,3) && cam.focal_x==cb.focal_x && cam.near_z==cb.near_z,6);
+    cb.focal_x=300;check(build(sb,2,cb) && psx_presentation_scene_sample(sa,sb,.5,&cam,out,3) && !out[0].interpolated,7); // big jump: cut
+    psx_presentation_scene_destroy(sa);psx_presentation_scene_destroy(sb);
+    psx_presentation_scene_set_zoom(was);
     return fail;
 }
 namespace {
