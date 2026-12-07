@@ -1944,7 +1944,7 @@ void gadget_track(const Frame& old_frame,const Frame& new_frame,const GeometrySa
                 const Batch& b=*nb->second;const uint32_t sv=b.source_vertex[tok&3];
                 const uint64_t key=(track_gouraud || track_tp)?(uint64_t(p.address)<<2|j):(uint64_t(b.descriptor)<<32)^(uint64_t(b.bone)<<20)^sv^(uint64_t(b.asset)<<44);
                 if(!seen.insert(key).second)continue;
-                TrackVert v{b.descriptor,b.bone,(track_gouraud || track_tp)?(p.address<<2|j):sv,2,uint8_t(b.kind),uint8_t(op),b.asset,p.address,0,0};
+                TrackVert v{b.descriptor,b.bone,(track_gouraud || track_tp)?(p.address<<2|j):sv+b.instance*1000u,2,uint8_t(b.kind),uint8_t(op),b.asset,p.address,0,0};
                 const uint32_t xy=w[1+j*stride];
                 v.x=float(((int32_t(xy&2047)^1024)-1024)+p.fraction_x[j]);v.y=float(((int32_t((xy>>16)&2047)^1024)-1024)+p.fraction_y[j]);
                 if(!native) {
@@ -2000,7 +2000,7 @@ void gadget_diag(const Frame& old_frame,const Frame& new_frame,const GeometrySam
         const auto f=nsrc.find(token&~uint64_t(3));if(f==nsrc.end())return 0;
         const Batch& x=*f->second;
         if(x.kind==Subdivision)return 1;
-        if((x.kind==Skeletal || x.kind==Rigid) && x.root_domain!=1)return x.kind==Skeletal?2:3;
+        if((x.kind==Skeletal || x.kind==Rigid) && x.root_domain!=1 && !admitted_source(x,interp_own_pose.load(std::memory_order_relaxed)))return x.kind==Skeletal?2:3;
         const auto k=nm.find(vertex_key(x,unsigned(token&3)));
         if(k==nm.end())return 6;
         if(k->second.ambiguous)return 5;
@@ -2008,7 +2008,7 @@ void gadget_diag(const Frame& old_frame,const Frame& new_frame,const GeometrySam
     };
     // 1. triangle classes, as build_geometry_draws decides them.
     std::unordered_set<uint64_t> ambiguous_tokens;
-    struct NativeObj {unsigned n=0,op=0;int x0=1<<20,y0=1<<20,x1=-(1<<20),y1=-(1<<20);};
+    struct NativeObj {unsigned n=0,op=0;int x0=1<<20,y0=1<<20,x1=-(1<<20),y1=-(1<<20);uint64_t lifetime=0;uint32_t owner=0;};
     std::map<std::tuple<uint32_t,uint32_t,uint32_t,uint32_t>,NativeObj> native_objs;
     struct Group {unsigned op=0,texpage=0,clut=0,cls[5]{},why[8]{};int x0=1<<20,y0=1<<20,x1=-(1<<20),y1=-(1<<20);};
     std::map<std::tuple<unsigned,unsigned,unsigned>,Group> groups;
@@ -2039,7 +2039,7 @@ void gadget_diag(const Frame& old_frame,const Frame& new_frame,const GeometrySam
                             auto& r=native_objs[std::make_tuple(x.kind,x.descriptor,x.asset,x.root_domain)];++r.n;
                             for(unsigned q=0;q<n;++q){const uint32_t xy=w[1+q*stride];const int px=(int32_t(xy&2047)^1024)-1024,py=(int32_t((xy>>16)&2047)^1024)-1024;
                                 r.x0=std::min(r.x0,px);r.y0=std::min(r.y0,py);r.x1=std::max(r.x1,px);r.y1=std::max(r.y1,py);}
-                            r.op=op&~3u;}}}}else if(!f->second.interpolated)interp=false;}
+                            r.op=op&~3u;r.lifetime=x.lifetime;r.owner=x.owner;}}}}else if(!f->second.interpolated)interp=false;}
                 cls=all?(interp?0:1):(src?2:3);
                 if(cls==2 && g)++g->why[reason];
                 if(cls==2 && path[0] && reason==5)for(unsigned k=0;k<3;++k) {
@@ -2102,7 +2102,7 @@ void gadget_diag(const Frame& old_frame,const Frame& new_frame,const GeometrySam
                     g.op,g.texpage,g.clut,g.cls[0],g.cls[1],g.cls[2],g.cls[3],g.cls[4],g.why[0],g.why[1],g.why[2],g.why[3],g.why[4],g.why[5],g.why[6],g.why[7],g.x0,g.y0,g.x1,g.y1);}
             // Ambiguous vertex keys: every batch of the frame with that key, and what differs from the first.
             std::map<VertexKey,std::vector<std::pair<const Batch*,unsigned>>> byKey;
-            for(const auto& x:new_frame.batches)if(!(x.kind==Subdivision || ((x.kind==Skeletal || x.kind==Rigid) && x.root_domain!=1)))
+            for(const auto& x:new_frame.batches)if(admitted_source(x,interp_own_pose.load(std::memory_order_relaxed)))
                 for(unsigned i=0;i<x.vertex_count;++i)if(x.presentation_valid&(1u<<i))byKey[vertex_key(x,i)].push_back({&x,i});
             std::unordered_set<uint64_t> drawn;for(const Packet& p:new_frame.packets)for(uint64_t t:p.source)if(t)drawn.insert(t);
             struct AmbRow {unsigned v[10]{};double dt=0;unsigned& operator[](unsigned i){return v[i];}};
@@ -2121,8 +2121,8 @@ void gadget_diag(const Frame& old_frame,const Frame& new_frame,const GeometrySam
             }
             for(const auto& e:amb)std::fprintf(out,"{\"ambiguous\":\"kind%u %08X/%08X owner %08X\",\"keys\":%u,\"batches\":%u,\"differ_matrix\":%u,\"differ_root\":%u,\"differ_input\":%u,\"lifetime0\":%u,\"drawn0\":%u,\"drawn1\":%u,\"drawn2\":%u,\"first_only\":%u,\"mean_dt\":%.1f}\n",
                 std::get<0>(e.first),std::get<1>(e.first),std::get<2>(e.first),std::get<3>(e.first),e.second.v[0],e.second.v[1],e.second.v[2],e.second.v[3],e.second.v[4],e.second.v[5],e.second.v[6],e.second.v[7],e.second.v[8],e.second.v[9],e.second.v[0]?e.second.dt/e.second.v[0]:0.0);
-            for(const auto& e:native_objs)std::fprintf(out,"{\"native_obj\":\"kind%u %08X/%08X rd%u\",\"tris\":%u,\"op\":\"%02X\",\"bbox\":[%d,%d,%d,%d]}\n",
-                std::get<0>(e.first),std::get<1>(e.first),std::get<2>(e.first),std::get<3>(e.first),e.second.n,e.second.op,e.second.x0,e.second.y0,e.second.x1,e.second.y1);
+            for(const auto& e:native_objs)std::fprintf(out,"{\"native_obj\":\"kind%u %08X/%08X rd%u\",\"tris\":%u,\"op\":\"%02X\",\"bbox\":[%d,%d,%d,%d],\"lifetime\":%llu,\"owner\":\"%08X\"}\n",
+                std::get<0>(e.first),std::get<1>(e.first),std::get<2>(e.first),std::get<3>(e.first),e.second.n,e.second.op,e.second.x0,e.second.y0,e.second.x1,e.second.y1,(unsigned long long)e.second.lifetime,e.second.owner);
             for(const auto& e:objs) {const Obj& o=e.second;
                 std::fprintf(out,"{\"obj\":\"%08X/%08X\",\"owner\":\"%08X\",\"verts\":%u,\"paired\":%u,\"turn_max\":%.1f,\"chord_mean\":%.2f,\"chord_max\":%.2f,\"chord_over1\":%u,\"bbox\":[%d,%d,%d,%d]}\n",
                     o.descriptor,o.asset,o.owner,o.n,o.paired,o.turn,o.paired?o.sum/o.paired:0.0,o.max,o.over1,o.x0,o.y0,o.x1,o.y1);}
