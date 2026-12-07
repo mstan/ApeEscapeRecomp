@@ -1253,6 +1253,134 @@ bool billboard_depth(const Frame& f,const Packet& packet,double depth[4]) {
     }
     return false;
 }
+// PSX_X_INTERP_SCREEN_LERP (OFF by default; live key PSX_X_INTERP_SCREEN_LERP=0|1). Effect primitives with no
+// source and no depth (snow flakes, rain streaks = GP0 lines, splash and glow sprites, sparkles) cannot be
+// re-projected, so every interpolated image drew them at the NEWER frame's native screen position: with
+// PSX_X_VK_UNLOCKED_THREAD they stand still for 4-8 displayed frames and then jump, against a world that moves every
+// frame (snow and rain step at 30 Hz, a glow halo trails Spike). With the switch ON each such primitive of the newer
+// frame is matched to the same primitive of the older frame (same GP0 opcode, same texture page/CLUT/UV words, similar
+// size; the nearest one within ScreenLerpRadius px, unambiguous, one-to-one) and drawn at the screen-space blend
+// old + (new - old) * alpha. Unmatched primitives (new particles, ambiguous rain) stay native as before. HUD packets
+// and large (> ScreenLerpMaxSize px) primitives are left alone.
+std::atomic<bool> interp_screen_lerp{false};
+std::atomic<uint64_t> slerp_pairs{0},slerp_candidates{0},slerp_matched{0},slerp_ambiguous{0},slerp_far{0},slerp_lines{0};
+constexpr double ScreenLerpRadius=24,ScreenLerpMaxSize=160;
+struct SlerpPrim {size_t k;unsigned op,n;double x[4],y[4];double cx,cy,w,h;uint64_t key;};
+struct SlerpMatch {size_t k;unsigned n;double ox[4],oy[4];};
+struct SlerpCache {uint64_t old_serial=0,new_serial=0;std::vector<SlerpMatch> matches;} slerp_cache;
+// Unsourced, depth-less polygons and plain lines of `f`, in screen space (packet XY + draw offset - area origin).
+void slerp_collect(const Frame& f,std::vector<SlerpPrim>& out) {
+    GpuDrawingEnvironment env=f.environment;
+    for(size_t k=0;k<f.packets.size();++k) {
+        const Packet& packet=f.packets[k];const uint32_t* w=f.commands.data()+packet.first;const unsigned op=w[0]>>24;
+        if(op==0xE3){env.area.left=w[0]&1023;env.area.top=(w[0]>>10)&511;continue;}
+        if(op==0xE5){const int32_t a=int32_t(w[0]&0x7FF),b=int32_t((w[0]>>11)&0x7FF);env.area.offset_x=(a^1024)-1024;env.area.offset_y=(b^1024)-1024;continue;}
+        if(packet.ui)continue;
+        SlerpPrim pr{};pr.k=k;pr.op=op;
+        const double ox=env.area.offset_x-double(env.area.left),oy=env.area.offset_y-double(env.area.top);
+        uint64_t key=uint64_t(op)<<56;
+        if((op&0xE0u)==0x20u) {
+            const bool texture=(op&4)!=0,shaded=(op&16)!=0;const unsigned n=(op&8)?4:3,stride=1+unsigned(texture)+unsigned(shaded);
+            if(packet.words!=n*stride+unsigned(!shaded))continue;
+            bool unknown=true,depth=true;
+            for(unsigned j=0;j<n;++j){if(packet.source[j] && !(packet.source[j]&ReprojectToken))unknown=false;if(!(packet.q[j]>0))depth=false;}
+            if(!unknown || depth)continue;
+            pr.n=n;
+            for(unsigned j=0;j<n;++j) {
+                const uint32_t xy=w[1+j*stride];
+                pr.x[j]=((int32_t(xy&2047)^1024)-1024)+packet.fraction_x[j]+ox;pr.y[j]=((int32_t((xy>>16)&2047)^1024)-1024)+packet.fraction_y[j]+oy;
+                if(texture)key=key*1000003u+(w[2+j*stride]&(j<2?0xFFFFFFFFu:0xFFFFu)); // UVs + CLUT (corner 0) + texpage (corner 1)
+            }
+        } else if((op&0xE8u)==0x40u && packet.words==((op&16u)?4u:3u)) {
+            if(packet.source[0]&&!(packet.source[0]&ReprojectToken))continue;
+            if(packet.source[1]&&!(packet.source[1]&ReprojectToken))continue;
+            pr.n=2;
+            for(unsigned j=0;j<2;++j) {
+                const uint32_t xy=w[1+j*((op&16u)?2u:1u)];
+                pr.x[j]=((int32_t(xy&2047)^1024)-1024)+ox;pr.y[j]=((int32_t((xy>>16)&2047)^1024)-1024)+oy;
+            }
+        } else continue;
+        double x0=1e9,x1=-1e9,y0=1e9,y1=-1e9;
+        for(unsigned j=0;j<pr.n;++j){x0=std::min(x0,pr.x[j]);x1=std::max(x1,pr.x[j]);y0=std::min(y0,pr.y[j]);y1=std::max(y1,pr.y[j]);}
+        pr.w=x1-x0;pr.h=y1-y0;pr.cx=(x0+x1)*.5;pr.cy=(y0+y1)*.5;
+        if(pr.w>ScreenLerpMaxSize || pr.h>ScreenLerpMaxSize)continue;
+        pr.key=key;out.push_back(pr);
+    }
+}
+void slerp_match(const Frame& old_frame,const Frame& new_frame,std::vector<SlerpMatch>& matches) {
+    std::vector<SlerpPrim> a,b;slerp_collect(old_frame,a);slerp_collect(new_frame,b);
+    slerp_candidates+=b.size();
+    struct Cand {double d;size_t i,j;};std::vector<Cand> cands;
+    std::vector<double> best(b.size(),1e30),second(b.size(),1e30);
+    for(size_t j=0;j<b.size();++j)for(size_t i=0;i<a.size();++i) {
+        if(a[i].key!=b[j].key || a[i].n!=b[j].n)continue;
+        if(std::abs(a[i].w-b[j].w)>std::max(4.0,.5*b[j].w) || std::abs(a[i].h-b[j].h)>std::max(4.0,.5*b[j].h))continue;
+        const double d=std::hypot(a[i].cx-b[j].cx,a[i].cy-b[j].cy);
+        if(d<best[j]){second[j]=best[j];best[j]=d;}else if(d<second[j])second[j]=d;
+        if(d<=ScreenLerpRadius)cands.push_back({d,i,j});
+    }
+    std::sort(cands.begin(),cands.end(),[](const Cand& x,const Cand& y){return x.d<y.d;});
+    std::vector<char> used_a(a.size(),0),used_b(b.size(),0);
+    for(const auto& c:cands) {
+        if(used_a[c.i] || used_b[c.j])continue;
+        // Ambiguous: a second candidate almost as near (dense rain/snow) -> keep native.
+        if(c.d>2 && second[c.j]<1.5*c.d){++slerp_ambiguous;used_b[c.j]=1;continue;}
+        used_a[c.i]=used_b[c.j]=1;
+        SlerpMatch m{};m.k=b[c.j].k;m.n=b[c.j].n;
+        // corners in the newer frame's packet space
+        for(unsigned q=0;q<m.n;++q){m.ox[q]=a[c.i].x[q];m.oy[q]=a[c.i].y[q];}
+        matches.push_back(m);++slerp_matched;if(m.n==2)++slerp_lines;
+    }
+    for(size_t j=0;j<b.size();++j)if(!used_b[j] && best[j]>ScreenLerpRadius && best[j]<1e29)++slerp_far;
+    std::sort(matches.begin(),matches.end(),[](const SlerpMatch& x,const SlerpMatch& y){return x.k<y.k;}); // screen_lerp walks packets in order
+}
+void screen_lerp(const Frame& f,const FastPair& p,GeometrySamples& result) {
+    if(!p.reproject_ok || !p.old_frame || p.new_frame!=&f)return;
+    if(slerp_cache.old_serial!=p.old_frame->serial || slerp_cache.new_serial!=f.serial) {
+        slerp_cache.old_serial=p.old_frame->serial;slerp_cache.new_serial=f.serial;slerp_cache.matches.clear();
+        slerp_match(*p.old_frame,f,slerp_cache.matches);++slerp_pairs;
+    }
+    const auto& cam=result.camera;double inverse[9]={1,0,0,0,1,0,0,0,1};
+    if(cam.flags && !inverse_linear(cam.view_linear,inverse))return;
+    const double a=result.alpha;
+    // the newer frame's screen->packet transform, per packet (offset/area tracked like slerp_collect)
+    GpuDrawingEnvironment env=f.environment;size_t next=0;
+    for(size_t k=0;k<f.packets.size() && next<slerp_cache.matches.size();++k) {
+        const uint32_t* w=f.commands.data()+f.packets[k].first;const unsigned op=w[0]>>24;
+        if(op==0xE3){env.area.left=w[0]&1023;env.area.top=(w[0]>>10)&511;continue;}
+        if(op==0xE5){const int32_t aa=int32_t(w[0]&0x7FF),bb=int32_t((w[0]>>11)&0x7FF);env.area.offset_x=(aa^1024)-1024;env.area.offset_y=(bb^1024)-1024;continue;}
+        const SlerpMatch& m=slerp_cache.matches[next];
+        if(m.k!=k)continue;
+        ++next;
+        Packet& packet=const_cast<Packet&>(f.packets[k]);
+        const double ox=env.area.offset_x-double(env.area.left),oy=env.area.offset_y-double(env.area.top);
+        const bool shaded=(op&16)!=0,texture=(op&4)!=0;
+        const unsigned stride=m.n==2?(shaded?2u:1u):1+unsigned(texture)+unsigned(shaded);
+        PsxPresentationSample corner[4]{};bool ok=true;
+        for(unsigned j=0;j<m.n && ok;++j) {
+            const uint32_t xy=w[1+j*stride];
+            const double nx=((int32_t(xy&2047)^1024)-1024)+(m.n==2?0:packet.fraction_x[j]),ny=((int32_t((xy>>16)&2047)^1024)-1024)+(m.n==2?0:packet.fraction_y[j]);
+            const double x=(m.ox[j]-ox)+(nx-(m.ox[j]-ox))*a,y=(m.oy[j]-oy)+(ny-(m.oy[j]-oy))*a;
+            constexpr double z=1024;
+            if(m.n==2) {corner[j].view[0]=(x-cam.center_x)*z/cam.focal_x;corner[j].view[1]=(y-cam.center_y)*z/cam.focal_y;corner[j].view[2]=z;}
+            else if(!reproject_point(cam,inverse,cam,x,y,z,corner[j].view))ok=false;
+            corner[j].interpolated=1;
+        }
+        if(!ok)continue;
+        for(unsigned j=0;j<m.n;++j) {
+            const uint64_t token=ReprojectToken|(uint64_t(k)<<2)|j;
+            packet.source[j]=token;(*result.vertices.map)[token]=corner[j];
+        }
+    }
+    static uint64_t win_ms=0;const uint64_t now_ms=SDL_GetTicks();
+    if(!win_ms)win_ms=now_ms;
+    if(now_ms-win_ms>=5000) {
+        std::fprintf(stderr,"[interp-slerp] t=%.1fs pairs=%llu candidates=%llu matched=%llu (lines %llu) ambiguous=%llu far=%llu%c",now_ms/1000.0,
+            (unsigned long long)slerp_pairs.exchange(0),(unsigned long long)slerp_candidates.exchange(0),(unsigned long long)slerp_matched.exchange(0),
+            (unsigned long long)slerp_lines.exchange(0),(unsigned long long)slerp_ambiguous.exchange(0),(unsigned long long)slerp_far.exchange(0),10);
+        std::fflush(stderr);win_ms=now_ms;
+    }
+}
 void reproject_unknown(const Frame& f,const FastPair& p,GeometrySamples& result) {
     if(!p.reproject_ok)return;
     uint64_t done=0,no_depth=0,failed=0,guarded=0;
@@ -1401,6 +1529,7 @@ bool geometry_samples(const Frame& old_frame,const Frame& new_frame,double alpha
             }
     }
     result=*fast; // shares the pair's vertex table (valid until the next sample of any pair)
+    if(ok && interp_screen_lerp.load(std::memory_order_relaxed))screen_lerp(new_frame,fast_pair,result); // before: re-projection wins
     if(ok && (interp_reproject.load(std::memory_order_relaxed) || interp_billboard.load(std::memory_order_relaxed) || interp_gadget_fx.load(std::memory_order_relaxed) || interp_swing_trail.load(std::memory_order_relaxed) || interp_punch_ribbon.load(std::memory_order_relaxed)))reproject_unknown(new_frame,fast_pair,result);
     gadget_diag(old_frame,new_frame,result,ok);
     return ok;
@@ -1595,6 +1724,13 @@ struct CameraOrthoInit {CameraOrthoInit() {
     std::fflush(stderr);
     psx_live_register("PSX_X_INTERP_CAMERA_ORTHO",interp_camera_ortho_live);
 }} camera_ortho_init;
+int interp_screen_lerp_live(const char* v,char* m,size_t c) {return interp_flag_live(interp_screen_lerp,"screen-space blend of matched depth-less effect primitives",v,m,c);}
+struct ScreenLerpInit {ScreenLerpInit() {
+    const char* e=std::getenv("PSX_X_INTERP_SCREEN_LERP");interp_screen_lerp=e && *e && std::strcmp(e,"0")!=0;
+    std::fprintf(stderr,"[interp] PSX_X_INTERP_SCREEN_LERP %s (depth-less effect sprites/lines matched to the older frame and blended in screen space; live key PSX_X_INTERP_SCREEN_LERP=0|1)%c",interp_screen_lerp.load()?"ON":"OFF",10);
+    std::fflush(stderr);
+    psx_live_register("PSX_X_INTERP_SCREEN_LERP",interp_screen_lerp_live);
+}} screen_lerp_init;
 } // namespace (reopened below)
 namespace {
 } // namespace (reopened below)
