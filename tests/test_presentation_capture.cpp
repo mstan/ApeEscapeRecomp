@@ -95,6 +95,7 @@ extern "C" int psx_live_register(const char* key,psx_live_handler handler) {
 extern "C" int ape_presentation_phase_interpolated(uint32_t phase);
 extern "C" int ape_presentation_scene_selftest();
 extern "C" double ape_presentation_reproject_selftest();
+extern "C" double ape_presentation_camera_ortho_selftest();
 extern "C" void ape_presentation_fast_stats(uint64_t*,uint64_t*,uint64_t*,uint64_t*);
 extern "C" void gpu_get_drawing_environment(GpuDrawingEnvironment* out) {*out={};out->area.right=383;out->area.top=fake_env_y;out->area.bottom=fake_env_y+239;out->area.offset_x=5;out->area.offset_y=fake_env_y+7;}
 extern "C" void psx_presentation_gpu_set_provider(PsxPresentationProvider fn,void* user) {provider=fn;provider_user=user;}
@@ -256,6 +257,9 @@ int main() {
      const int st=ape_presentation_scene_selftest();if(st)std::cerr<<"scene selftest check "<<st<<" failed"<<std::endl;assert(st==0);}
     // PSX_X_INTERP_REPROJECT: native corner -> world -> camera round trip is exact (with and without view_linear).
     {const double e=ape_presentation_reproject_selftest();assert(e>=0 && e<1e-6);}
+    // PSX_X_INTERP_CAMERA_ORTHO: the logged sheared camera is refused strictly, split into rotation + view_linear,
+    // and projects exactly like the native matrix; a 0.2 shear is refused.
+    {const double e=ape_presentation_camera_ortho_selftest();std::cerr<<"camera_ortho_selftest worst="<<e<<'\n';assert(e>=0 && e<1e-9);}
     geometry_control_contract();
     assert(hooks().size()==45 && hooks().at(0x80016B44).word==0xE88C0000);
     assert(report().find("\"active\":0")!=std::string::npos);

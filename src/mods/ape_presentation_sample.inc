@@ -215,6 +215,47 @@ bool authored_camera(const Batch& ref,const double linear[9],const double transl
     camera.flags=PSX_PRESENTATION_CAMERA_VIEW_LINEAR;
     return true;
 }
+// PSX_X_INTERP_CAMERA_ORTHO (OFF by default; live key PSX_X_INTERP_CAMERA_ORTHO=0|1). Some in-level cameras
+// (seen in the user's 120/240 Hz sessions: up to 43 of 150 ticks per 5 s) carry a native view matrix whose rows are
+// each unit length but not quite orthogonal (row1.row2 = -0.0036 after the lens; the pose check allows 0.002), so
+// psx_presentation_pose_from_matrix refuses it ("new/old camera is not a qualified rigid transform") and the whole
+// tick is shown native: a 33 ms hold in the middle of smooth play. With the switch ON such a matrix L (with its
+// translation t) is split like the authored path does: pose = the nearest rotation R (polar decomposition of the
+// row-normalized L; refused when any element moves by more than CameraOrthoMaxDelta), camera position = -L^-1 t,
+// view_linear = L R^T. The projection L (p - c) stays exactly the native one at both ends of the pair.
+std::atomic<bool> interp_camera_ortho{false};
+std::atomic<uint64_t> camera_ortho_used{0},camera_ortho_refused{0};
+constexpr double CameraOrthoMaxDelta=.02;
+bool camera_ortho(const double raw[9],const double raw_translation[3],PsxPresentationCamera& camera) {
+    double r[9];
+    for(unsigned row=0;row<3;++row) {
+        const double length=std::hypot(std::hypot(raw[row*3],raw[row*3+1]),raw[row*3+2]);
+        if(!std::isfinite(length) || length<1e-9)return false;
+        for(unsigned col=0;col<3;++col)r[row*3+col]=raw[row*3+col]/length;
+    }
+    double q[9];std::memcpy(q,r,sizeof q);
+    for(unsigned it=0;it<12;++it) {
+        double inv[9];if(!inverse_linear(q,inv))return false;
+        for(unsigned row=0;row<3;++row)for(unsigned col=0;col<3;++col)q[row*3+col]=.5*(q[row*3+col]+inv[col*3+row]);
+    }
+    for(unsigned i=0;i<9;++i)if(!std::isfinite(q[i]) || std::abs(q[i]-r[i])>CameraOrthoMaxDelta)return false;
+    PsxPresentationPose world_to_view{};const double zero[3]={0,0,0};
+    if(!psx_presentation_pose_from_matrix(&world_to_view,q,zero,1))return false;
+    double inverse[9];if(!inverse_linear(raw,inverse))return false;
+    camera={};
+    camera.pose.rotation[0]=world_to_view.rotation[0];
+    for(unsigned i=1;i<4;++i)camera.pose.rotation[i]=-world_to_view.rotation[i];
+    for(unsigned i=0;i<3;++i) {
+        camera.pose.scale[i]=1;camera.pose.position[i]=0;
+        for(unsigned k=0;k<3;++k)camera.pose.position[i]-=inverse[i*3+k]*raw_translation[k];
+    }
+    for(unsigned row=0;row<3;++row)for(unsigned col=0;col<3;++col) {
+        camera.view_linear[row*3+col]=0;
+        for(unsigned k=0;k<3;++k)camera.view_linear[row*3+col]+=raw[row*3+k]*q[col*3+k];
+    }
+    camera.flags=PSX_PRESENTATION_CAMERA_VIEW_LINEAR;
+    return true;
+}
 bool frame_camera(const Batch& ref,PsxPresentationCamera& camera,bool force_generic=false) {
     PsxPresentationPose world_to_view{};
     double lens[3],linear[9],translation[3];
@@ -237,6 +278,7 @@ bool frame_camera(const Batch& ref,PsxPresentationCamera& camera,bool force_gene
         }
     }
     if(!authored) {
+        double raw[9],raw_translation[3];std::memcpy(raw,linear,sizeof raw);std::memcpy(raw_translation,translation,sizeof raw_translation);
         // View rows are independently normalized camera basis axes. Removing
         // their bounded Q12 length error must precede rigid TRS conversion;
         // treating that row error as object-style column scale creates shear.
@@ -248,13 +290,18 @@ bool frame_camera(const Batch& ref,PsxPresentationCamera& camera,bool force_gene
             for(unsigned col=0;col<3;++col)linear[row*3+col]/=length;
             translation[row]/=length;
         }
-        if(!psx_presentation_pose_from_matrix(&world_to_view,linear,translation,1)) {++camera_outcomes[5];return false;}
-        const double origin[3]={0,0,0};
-        if(!psx_presentation_pose_point(&world_to_view,origin,1,camera.pose.position)) {++camera_outcomes[5];return false;}
-        ++camera_outcomes[3];
-        camera.pose.rotation[0]=world_to_view.rotation[0];
-        for(unsigned i=1;i<4;++i)camera.pose.rotation[i]=-world_to_view.rotation[i];
-        for(unsigned i=0;i<3;++i)camera.pose.scale[i]=1;
+        if(!psx_presentation_pose_from_matrix(&world_to_view,linear,translation,1)) {
+            if(!interp_camera_ortho.load(std::memory_order_relaxed)) {++camera_outcomes[5];return false;}
+            if(!camera_ortho(raw,raw_translation,camera)) {++camera_ortho_refused;++camera_outcomes[5];return false;}
+            ++camera_ortho_used;++camera_outcomes[3];
+        } else {
+            const double origin[3]={0,0,0};
+            if(!psx_presentation_pose_point(&world_to_view,origin,1,camera.pose.position)) {++camera_outcomes[5];return false;}
+            ++camera_outcomes[3];
+            camera.pose.rotation[0]=world_to_view.rotation[0];
+            for(unsigned i=1;i<4;++i)camera.pose.rotation[i]=-world_to_view.rotation[i];
+            for(unsigned i=0;i<3;++i)camera.pose.scale[i]=1;
+        }
     }
     camera.focal_x=ref.presentation[0].focal_x*lens[0];
     camera.focal_y=ref.presentation[0].focal_y*lens[1];
@@ -1240,6 +1287,134 @@ bool billboard_depth(const Frame& f,const Packet& packet,double depth[4]) {
     }
     return false;
 }
+// PSX_X_INTERP_SCREEN_LERP (OFF by default; live key PSX_X_INTERP_SCREEN_LERP=0|1). Effect primitives with no
+// source and no depth (snow flakes, rain streaks = GP0 lines, splash and glow sprites, sparkles) cannot be
+// re-projected, so every interpolated image drew them at the NEWER frame's native screen position: with
+// PSX_X_VK_UNLOCKED_THREAD they stand still for 4-8 displayed frames and then jump, against a world that moves every
+// frame (snow and rain step at 30 Hz, a glow halo trails Spike). With the switch ON each such primitive of the newer
+// frame is matched to the same primitive of the older frame (same GP0 opcode, same texture page/CLUT/UV words, similar
+// size; the nearest one within ScreenLerpRadius px, unambiguous, one-to-one) and drawn at the screen-space blend
+// old + (new - old) * alpha. Unmatched primitives (new particles, ambiguous rain) stay native as before. HUD packets
+// and large (> ScreenLerpMaxSize px) primitives are left alone.
+std::atomic<bool> interp_screen_lerp{false};
+std::atomic<uint64_t> slerp_pairs{0},slerp_candidates{0},slerp_matched{0},slerp_ambiguous{0},slerp_far{0},slerp_lines{0};
+constexpr double ScreenLerpRadius=24,ScreenLerpMaxSize=160;
+struct SlerpPrim {size_t k;unsigned op,n;double x[4],y[4];double cx,cy,w,h;uint64_t key;};
+struct SlerpMatch {size_t k;unsigned n;double ox[4],oy[4];};
+struct SlerpCache {uint64_t old_serial=0,new_serial=0;std::vector<SlerpMatch> matches;} slerp_cache;
+// Unsourced, depth-less polygons and plain lines of `f`, in screen space (packet XY + draw offset - area origin).
+void slerp_collect(const Frame& f,std::vector<SlerpPrim>& out) {
+    GpuDrawingEnvironment env=f.environment;
+    for(size_t k=0;k<f.packets.size();++k) {
+        const Packet& packet=f.packets[k];const uint32_t* w=f.commands.data()+packet.first;const unsigned op=w[0]>>24;
+        if(op==0xE3){env.area.left=w[0]&1023;env.area.top=(w[0]>>10)&511;continue;}
+        if(op==0xE5){const int32_t a=int32_t(w[0]&0x7FF),b=int32_t((w[0]>>11)&0x7FF);env.area.offset_x=(a^1024)-1024;env.area.offset_y=(b^1024)-1024;continue;}
+        if(packet.ui)continue;
+        SlerpPrim pr{};pr.k=k;pr.op=op;
+        const double ox=env.area.offset_x-double(env.area.left),oy=env.area.offset_y-double(env.area.top);
+        uint64_t key=uint64_t(op)<<56;
+        if((op&0xE0u)==0x20u) {
+            const bool texture=(op&4)!=0,shaded=(op&16)!=0;const unsigned n=(op&8)?4:3,stride=1+unsigned(texture)+unsigned(shaded);
+            if(packet.words!=n*stride+unsigned(!shaded))continue;
+            bool unknown=true,depth=true;
+            for(unsigned j=0;j<n;++j){if(packet.source[j] && !(packet.source[j]&ReprojectToken))unknown=false;if(!(packet.q[j]>0))depth=false;}
+            if(!unknown || depth)continue;
+            pr.n=n;
+            for(unsigned j=0;j<n;++j) {
+                const uint32_t xy=w[1+j*stride];
+                pr.x[j]=((int32_t(xy&2047)^1024)-1024)+packet.fraction_x[j]+ox;pr.y[j]=((int32_t((xy>>16)&2047)^1024)-1024)+packet.fraction_y[j]+oy;
+                if(texture)key=key*1000003u+(w[2+j*stride]&(j<2?0xFFFFFFFFu:0xFFFFu)); // UVs + CLUT (corner 0) + texpage (corner 1)
+            }
+        } else if((op&0xE8u)==0x40u && packet.words==((op&16u)?4u:3u)) {
+            if(packet.source[0]&&!(packet.source[0]&ReprojectToken))continue;
+            if(packet.source[1]&&!(packet.source[1]&ReprojectToken))continue;
+            pr.n=2;
+            for(unsigned j=0;j<2;++j) {
+                const uint32_t xy=w[1+j*((op&16u)?2u:1u)];
+                pr.x[j]=((int32_t(xy&2047)^1024)-1024)+ox;pr.y[j]=((int32_t((xy>>16)&2047)^1024)-1024)+oy;
+            }
+        } else continue;
+        double x0=1e9,x1=-1e9,y0=1e9,y1=-1e9;
+        for(unsigned j=0;j<pr.n;++j){x0=std::min(x0,pr.x[j]);x1=std::max(x1,pr.x[j]);y0=std::min(y0,pr.y[j]);y1=std::max(y1,pr.y[j]);}
+        pr.w=x1-x0;pr.h=y1-y0;pr.cx=(x0+x1)*.5;pr.cy=(y0+y1)*.5;
+        if(pr.w>ScreenLerpMaxSize || pr.h>ScreenLerpMaxSize)continue;
+        pr.key=key;out.push_back(pr);
+    }
+}
+void slerp_match(const Frame& old_frame,const Frame& new_frame,std::vector<SlerpMatch>& matches) {
+    std::vector<SlerpPrim> a,b;slerp_collect(old_frame,a);slerp_collect(new_frame,b);
+    slerp_candidates+=b.size();
+    struct Cand {double d;size_t i,j;};std::vector<Cand> cands;
+    std::vector<double> best(b.size(),1e30),second(b.size(),1e30);
+    for(size_t j=0;j<b.size();++j)for(size_t i=0;i<a.size();++i) {
+        if(a[i].key!=b[j].key || a[i].n!=b[j].n)continue;
+        if(std::abs(a[i].w-b[j].w)>std::max(4.0,.5*b[j].w) || std::abs(a[i].h-b[j].h)>std::max(4.0,.5*b[j].h))continue;
+        const double d=std::hypot(a[i].cx-b[j].cx,a[i].cy-b[j].cy);
+        if(d<best[j]){second[j]=best[j];best[j]=d;}else if(d<second[j])second[j]=d;
+        if(d<=ScreenLerpRadius)cands.push_back({d,i,j});
+    }
+    std::sort(cands.begin(),cands.end(),[](const Cand& x,const Cand& y){return x.d<y.d;});
+    std::vector<char> used_a(a.size(),0),used_b(b.size(),0);
+    for(const auto& c:cands) {
+        if(used_a[c.i] || used_b[c.j])continue;
+        // Ambiguous: a second candidate almost as near (dense rain/snow) -> keep native.
+        if(c.d>2 && second[c.j]<1.5*c.d){++slerp_ambiguous;used_b[c.j]=1;continue;}
+        used_a[c.i]=used_b[c.j]=1;
+        SlerpMatch m{};m.k=b[c.j].k;m.n=b[c.j].n;
+        // corners in the newer frame's packet space
+        for(unsigned q=0;q<m.n;++q){m.ox[q]=a[c.i].x[q];m.oy[q]=a[c.i].y[q];}
+        matches.push_back(m);++slerp_matched;if(m.n==2)++slerp_lines;
+    }
+    for(size_t j=0;j<b.size();++j)if(!used_b[j] && best[j]>ScreenLerpRadius && best[j]<1e29)++slerp_far;
+    std::sort(matches.begin(),matches.end(),[](const SlerpMatch& x,const SlerpMatch& y){return x.k<y.k;}); // screen_lerp walks packets in order
+}
+void screen_lerp(const Frame& f,const FastPair& p,GeometrySamples& result) {
+    if(!p.reproject_ok || !p.old_frame || p.new_frame!=&f)return;
+    if(slerp_cache.old_serial!=p.old_frame->serial || slerp_cache.new_serial!=f.serial) {
+        slerp_cache.old_serial=p.old_frame->serial;slerp_cache.new_serial=f.serial;slerp_cache.matches.clear();
+        slerp_match(*p.old_frame,f,slerp_cache.matches);++slerp_pairs;
+    }
+    const auto& cam=result.camera;double inverse[9]={1,0,0,0,1,0,0,0,1};
+    if(cam.flags && !inverse_linear(cam.view_linear,inverse))return;
+    const double a=result.alpha;
+    // the newer frame's screen->packet transform, per packet (offset/area tracked like slerp_collect)
+    GpuDrawingEnvironment env=f.environment;size_t next=0;
+    for(size_t k=0;k<f.packets.size() && next<slerp_cache.matches.size();++k) {
+        const uint32_t* w=f.commands.data()+f.packets[k].first;const unsigned op=w[0]>>24;
+        if(op==0xE3){env.area.left=w[0]&1023;env.area.top=(w[0]>>10)&511;continue;}
+        if(op==0xE5){const int32_t aa=int32_t(w[0]&0x7FF),bb=int32_t((w[0]>>11)&0x7FF);env.area.offset_x=(aa^1024)-1024;env.area.offset_y=(bb^1024)-1024;continue;}
+        const SlerpMatch& m=slerp_cache.matches[next];
+        if(m.k!=k)continue;
+        ++next;
+        Packet& packet=const_cast<Packet&>(f.packets[k]);
+        const double ox=env.area.offset_x-double(env.area.left),oy=env.area.offset_y-double(env.area.top);
+        const bool shaded=(op&16)!=0,texture=(op&4)!=0;
+        const unsigned stride=m.n==2?(shaded?2u:1u):1+unsigned(texture)+unsigned(shaded);
+        PsxPresentationSample corner[4]{};bool ok=true;
+        for(unsigned j=0;j<m.n && ok;++j) {
+            const uint32_t xy=w[1+j*stride];
+            const double nx=((int32_t(xy&2047)^1024)-1024)+(m.n==2?0:packet.fraction_x[j]),ny=((int32_t((xy>>16)&2047)^1024)-1024)+(m.n==2?0:packet.fraction_y[j]);
+            const double x=(m.ox[j]-ox)+(nx-(m.ox[j]-ox))*a,y=(m.oy[j]-oy)+(ny-(m.oy[j]-oy))*a;
+            constexpr double z=1024;
+            if(m.n==2) {corner[j].view[0]=(x-cam.center_x)*z/cam.focal_x;corner[j].view[1]=(y-cam.center_y)*z/cam.focal_y;corner[j].view[2]=z;}
+            else if(!reproject_point(cam,inverse,cam,x,y,z,corner[j].view))ok=false;
+            corner[j].interpolated=1;
+        }
+        if(!ok)continue;
+        for(unsigned j=0;j<m.n;++j) {
+            const uint64_t token=ReprojectToken|(uint64_t(k)<<2)|j;
+            packet.source[j]=token;(*result.vertices.map)[token]=corner[j];
+        }
+    }
+    static uint64_t win_ms=0;const uint64_t now_ms=SDL_GetTicks();
+    if(!win_ms)win_ms=now_ms;
+    if(now_ms-win_ms>=5000) {
+        std::fprintf(stderr,"[interp-slerp] t=%.1fs pairs=%llu candidates=%llu matched=%llu (lines %llu) ambiguous=%llu far=%llu%c",now_ms/1000.0,
+            (unsigned long long)slerp_pairs.exchange(0),(unsigned long long)slerp_candidates.exchange(0),(unsigned long long)slerp_matched.exchange(0),
+            (unsigned long long)slerp_lines.exchange(0),(unsigned long long)slerp_ambiguous.exchange(0),(unsigned long long)slerp_far.exchange(0),10);
+        std::fflush(stderr);win_ms=now_ms;
+    }
+}
 void reproject_unknown(const Frame& f,const FastPair& p,GeometrySamples& result) {
     if(!p.reproject_ok)return;
     uint64_t done=0,no_depth=0,failed=0,guarded=0;
@@ -1333,6 +1508,9 @@ void reproject_unknown(const Frame& f,const FastPair& p,GeometrySamples& result)
                 (unsigned long long)trail_heads.exchange(0),(unsigned long long)trail_head_moved.exchange(0),(unsigned long long)trail_no_old_head.exchange(0),
                 (unsigned long long)sn,sn?ss/1000.0/sn:0.0,trail_shift_max_mpx.exchange(0)/1000.0,10);
         }
+        if(interp_camera_ortho.load())
+            std::fprintf(stderr,"[interp-camera] t=%.1fs ortho used=%llu refused=%llu (cumulative)%c",now_ms/1000.0,
+                (unsigned long long)camera_ortho_used.load(),(unsigned long long)camera_ortho_refused.load(),10);
         if(interp_gadget_fx.load())
             std::fprintf(stderr,"[interp-tags] t=%.1fs gadget-fx recorded=%llu rejected=%llu%c",now_ms/1000.0,
                 (unsigned long long)gfx_recorded.exchange(0),(unsigned long long)gfx_rejected.exchange(0),10);
@@ -1385,6 +1563,7 @@ bool geometry_samples(const Frame& old_frame,const Frame& new_frame,double alpha
             }
     }
     result=*fast; // shares the pair's vertex table (valid until the next sample of any pair)
+    if(ok && interp_screen_lerp.load(std::memory_order_relaxed))screen_lerp(new_frame,fast_pair,result); // before: re-projection wins
     if(ok && (interp_reproject.load(std::memory_order_relaxed) || interp_billboard.load(std::memory_order_relaxed) || interp_gadget_fx.load(std::memory_order_relaxed) || interp_swing_trail.load(std::memory_order_relaxed) || interp_punch_ribbon.load(std::memory_order_relaxed)))reproject_unknown(new_frame,fast_pair,result);
     gadget_diag(old_frame,new_frame,result,ok);
     return ok;
@@ -1539,6 +1718,54 @@ extern "C" double ape_presentation_reproject_selftest() {
     }
     return worst;
 }
+// Test accessor: PSX_X_INTERP_CAMERA_ORTHO. The sheared camera matrix logged in the user's session
+// (rows unit length, row1.row2 = -0.0036) must be refused by the strict pose check, accepted by camera_ortho, and
+// project world points exactly like the native matrix (view = L p + t). A strongly sheared matrix must be refused.
+// Returns the worst relative view error (or -1 when a step behaved wrongly).
+extern "C" double ape_presentation_camera_ortho_selftest() {
+    const double lens[3]={1,3040.0/4096.0,1};
+    const int16_t native[9]={3367,0,2364,762,2746,-1088,-2136,1781,3041};
+    double l[9],t[3]={-1200.5,800.25,5400};
+    for(unsigned i=0;i<9;++i)l[i]=native[i]/4096.0/lens[i/3];
+    double n[9];
+    for(unsigned row=0;row<3;++row){const double len=std::hypot(std::hypot(l[row*3],l[row*3+1]),l[row*3+2]);for(unsigned c=0;c<3;++c)n[row*3+c]=l[row*3+c]/len;}
+    PsxPresentationPose strict{};const double zero[3]={0,0,0};
+    if(psx_presentation_pose_from_matrix(&strict,n,zero,1))return -1; // the strict check must refuse it
+    PsxPresentationCamera c{};
+    if(!camera_ortho(l,t,c))return -1;
+    double inverse[9];if(!inverse_linear(c.view_linear,inverse))return -1;
+    double worst=0;
+    const double points[3][3]={{0,0,0},{1500,-300,-2000},{-4000,250,7000}};
+    for(const auto& p:points) {
+        double expect[3],rel[3],view[3],got[3];
+        for(unsigned r=0;r<3;++r){expect[r]=t[r];for(unsigned k=0;k<3;++k)expect[r]+=l[r*3+k]*p[k];}
+        for(unsigned k=0;k<3;++k)rel[k]=p[k]-c.pose.position[k];
+        PsxPresentationPose rot=c.pose;for(double& v:rot.position)v=0;
+        if(!psx_presentation_pose_point(&rot,rel,1,view))return -1;
+        for(unsigned r=0;r<3;++r){got[r]=0;for(unsigned k=0;k<3;++k)got[r]+=c.view_linear[r*3+k]*view[k];}
+        double scale=0;for(unsigned r=0;r<3;++r)scale=std::max(scale,std::abs(expect[r]));
+        for(unsigned r=0;r<3;++r)worst=std::max(worst,std::abs(got[r]-expect[r])/std::max(1.0,scale));
+    }
+    double sheared[9];std::memcpy(sheared,l,sizeof sheared);sheared[3]+=.2;
+    PsxPresentationCamera d{};if(camera_ortho(sheared,t,d))return -1; // 0.2 shear is not a camera
+    return worst;
+}
+namespace {
+int interp_camera_ortho_live(const char* v,char* m,size_t c) {return interp_flag_live(interp_camera_ortho,"orthonormalized pose for slightly sheared native cameras",v,m,c);}
+struct CameraOrthoInit {CameraOrthoInit() {
+    const char* e=std::getenv("PSX_X_INTERP_CAMERA_ORTHO");interp_camera_ortho=e && *e && std::strcmp(e,"0")!=0;
+    std::fprintf(stderr,"[interp] PSX_X_INTERP_CAMERA_ORTHO %s (slightly sheared native cameras use their nearest rotation + exact view_linear instead of a native tick; live key PSX_X_INTERP_CAMERA_ORTHO=0|1)%c",interp_camera_ortho.load()?"ON":"OFF",10);
+    std::fflush(stderr);
+    psx_live_register("PSX_X_INTERP_CAMERA_ORTHO",interp_camera_ortho_live);
+}} camera_ortho_init;
+int interp_screen_lerp_live(const char* v,char* m,size_t c) {return interp_flag_live(interp_screen_lerp,"screen-space blend of matched depth-less effect primitives",v,m,c);}
+struct ScreenLerpInit {ScreenLerpInit() {
+    const char* e=std::getenv("PSX_X_INTERP_SCREEN_LERP");interp_screen_lerp=e && *e && std::strcmp(e,"0")!=0;
+    std::fprintf(stderr,"[interp] PSX_X_INTERP_SCREEN_LERP %s (depth-less effect sprites/lines matched to the older frame and blended in screen space; live key PSX_X_INTERP_SCREEN_LERP=0|1)%c",interp_screen_lerp.load()?"ON":"OFF",10);
+    std::fflush(stderr);
+    psx_live_register("PSX_X_INTERP_SCREEN_LERP",interp_screen_lerp_live);
+}} screen_lerp_init;
+} // namespace (reopened below)
 namespace {
 } // namespace (reopened below)
 // Test/diagnostic accessor (cumulative since boot): VERIFY compares, mismatches, pair builds, alpha reuses.
