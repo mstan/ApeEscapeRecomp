@@ -850,6 +850,7 @@ bool reproject_point(const PsxPresentationCamera& from,const double from_inverse
     return psx_presentation_pose_point(&from.pose,calibrated,0,world) && psx_presentation_pose_point(&to.pose,world,1,out) &&
         std::isfinite(out[0]) && std::isfinite(out[1]) && std::isfinite(out[2]);
 }
+std::atomic<bool> interp_overlay_prims{false}; // PSX_X_INTERP_OVERLAY_PRIMS, see append_overlay_packets
 // PSX_X_INTERP_BILLBOARD (OFF by default; live key PSX_X_INTERP_BILLBOARD=0|1). Water effect quads whose corners
 // are copied into the packet through plain LW/SW (no PGXP word lineage, so neither a source token nor a depth):
 //  - ripple rings, routine 0x8006FA10: per ring step two RTPS (inner/outer radius of the ring in the effect's own
@@ -1006,7 +1007,7 @@ bool geometry_samples(const Frame& old_frame,const Frame& new_frame,double alpha
     report_split();
     const int mode=interp_fast_mode.load();
     const bool live_pair=mode && &new_frame==published.get() && &old_frame==previous_gpu_frame.get();
-    if(interp_overlay_native.load(std::memory_order_relaxed) && ape_interp_overlay_active && ape_interp_overlay_active()) {
+    if(interp_overlay_native.load(std::memory_order_relaxed) && !interp_overlay_prims.load(std::memory_order_relaxed) && ape_interp_overlay_active && ape_interp_overlay_active()) {
         ++interp_overlay_refused;result.vertices.map->clear();result.error="mod overlay drawn outside the display list";return false;
     }
     if(!live_pair)return geometry_samples_original(old_frame,new_frame,alpha,result);
@@ -1076,6 +1077,45 @@ struct InterpTagsInit {
         psx_live_register("PSX_X_INTERP_BILLBOARD",interp_billboard_live);
     }
 } interp_tags_init;
+// PSX_X_INTERP_OVERLAY_PRIMS (OFF by default; live key PSX_X_INTERP_OVERLAY_PRIMS=0|1). The Quick Gadget Select row
+// is drawn with direct GP0 writes at VBlank, outside the display list. With the switch ON the row's latest GP0 words
+// (published by the plugin each VBlank, rectangles + E1/E2 only) are appended at the end of each captured frame as
+// packets without sources, so the interpolated image draws the row too, at its native position, on top: the
+// row stops flickering and the scene stays at 60 FPS. Takes precedence over PSX_X_INTERP_OVERLAY_NATIVE.
+} // namespace (reopened below)
+extern "C" { const uint32_t* ape_overlay_gp0_words_ptr=nullptr; const unsigned* ape_overlay_gp0_count_ptr=nullptr; } // set by the plugin
+namespace {
+std::atomic<uint64_t> overlay_frames{0},overlay_packets{0},overlay_rejected{0};
+void append_overlay_packets(Frame& frame) {
+    if(!interp_overlay_prims.load(std::memory_order_relaxed))return;
+    if(!ape_overlay_gp0_words_ptr || !ape_overlay_gp0_count_ptr)return;
+    const unsigned count=std::min(*ape_overlay_gp0_count_ptr,256u);
+    if(!count)return;
+    const uint32_t* w=ape_overlay_gp0_words_ptr;
+    // Validate the whole list first: only E1/E2 and rectangles, complete.
+    for(unsigned offset=0;offset<count;) {
+        const unsigned op=w[offset]>>24;const int length=gpu_gp0_command_word_count(uint8_t(op));
+        if(length<=0 || unsigned(length)>count-offset || !(op==0xE1 || op==0xE2 || (op&0xE0u)==0x60u)) {++overlay_rejected;return;}
+        offset+=unsigned(length);
+    }
+    if(frame.commands.size()+count>MaxWords || frame.packets.size()+count>MaxNodes) {++overlay_rejected;return;}
+    for(unsigned offset=0;offset<count;) {
+        const unsigned op=w[offset]>>24;const unsigned length=unsigned(gpu_gp0_command_word_count(uint8_t(op)));
+        Packet p{};p.address=0;p.first=uint32_t(frame.commands.size());p.words=length;
+        for(unsigned i=0;i<length;++i)frame.commands.push_back(w[offset+i]);
+        frame.packets.push_back(p);++overlay_packets;offset+=length;
+    }
+    ++overlay_frames;
+}
+int interp_overlay_prims_live(const char* v,char* m,size_t c) {return interp_flag_live(interp_overlay_prims,"overlay rows drawn in interpolated images",v,m,c);}
+struct InterpOverlayPrimsInit {
+    InterpOverlayPrimsInit() {
+        const char* a=std::getenv("PSX_X_INTERP_OVERLAY_PRIMS");interp_overlay_prims=a && *a && std::strcmp(a,"0")!=0;
+        std::fprintf(stderr,"[interp] PSX_X_INTERP_OVERLAY_PRIMS %s (Quick Gadget Select row drawn in interpolated images; live key PSX_X_INTERP_OVERLAY_PRIMS=0|1)%c",interp_overlay_prims.load()?"ON":"OFF",10);
+        std::fflush(stderr);
+        psx_live_register("PSX_X_INTERP_OVERLAY_PRIMS",interp_overlay_prims_live);
+    }
+} interp_overlay_prims_init;
 int interp_overlay_live(const char* value,char* msg,size_t cap) {
     if(!value || (std::strcmp(value,"0") && std::strcmp(value,"1")))return -1;
     const bool on=value[0]=='1',was=interp_overlay_native.exchange(on);

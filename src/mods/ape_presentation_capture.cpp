@@ -716,6 +716,7 @@ void capture_ui(Frame& frame) {
     }
 }
 void bind_probe(const Frame& f); // ape_presentation_sample.inc (diag)
+void append_overlay_packets(Frame& frame); // ape_presentation_sample.inc (PSX_X_INTERP_OVERLAY_PRIMS)
 void finish(CPUState* cpu, uint32_t) {
     if (!open) return;
     observed_cpu=cpu;
@@ -735,6 +736,7 @@ void finish(CPUState* cpu, uint32_t) {
     water_addr_prev.swap(water_addr);water_addr.clear();
     water_entries_prev.swap(water_entries);water_entries.clear();
     if(gpu_capture)capture_ui(*writing);
+    append_overlay_packets(*writing);
     {
         // Submission rate per ~5 s window (each one queues a full-VRAM snapshot).
         static uint64_t win=0,subs=0,drops_at=0;const uint64_t now=SDL_GetTicks();
