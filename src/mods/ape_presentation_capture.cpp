@@ -19,6 +19,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <memory>
 #include <mutex>
 #include <unordered_map>
@@ -354,7 +355,9 @@ void camera_composition_after(CPUState* cpu,uint32_t) {
     if(!pgxp_tag_word_source(op.pointer,op.view[0],op.witness)) {++tag_failures;return;}
     camera_compositions[key]=op;++composition_count;
 }
+void water_flush();
 void scope_begin(CPUState* cpu,uint32_t pc) {
+    water_flush();
     projection_scopes.erase(projection_frame(cpu));scope={};scope_event=pc;
 }
 void scope_bind(CPUState* cpu) {
@@ -376,6 +379,216 @@ bool retain_source(uint64_t token, unsigned depth = 0) {
     if (writing->batches.size() == MaxBatches) { ++writing->overflow; return false; }
     writing->batches.push_back(b); record.copied_submission = writing->serial;
     return true;
+}
+// PSX_X_INTERP_WATER_BIND (default OFF). The original water-line wobble (0x8001F434, called for Spike at
+// 0x80063984 right after his skeletal projection) adds a>>1 to X and a>>2 to Y (a = 0..7 from the frame counter,
+// depth and Y) of every vertex below the water line in the 0x800E7D00 table, with LHU/SH. The half stores drop the
+// PGXP source tag, so the packets built from those entries carry none: swimming frames fail with "missing original
+// world-camera composition binding" and wading frames draw the underwater part natively (30 Hz). There is no hook
+// between the wobble and the packet builder, so at the next projection scope (or DrawOTag) the table entries of the
+// last skeletal scope are compared with their own projections: an untagged entry equal to its projection plus a
+// wobble offset (0<=dx<=3, dy=dx>>1) gets a derived source (Subdivision record, edge_style 3, both parents = the
+// projection, offset in local[0..1]; offset 0 reuses the projection's token) indexed by its value. capture_list
+// resolves untagged polygon vertices through that index only when every candidate is the same source vertex with
+// the same offset, and only when every vertex of the packet then has a source. Interpolated frames draw the
+// sampled projection plus the newer frame's wobble offset.
+bool interp_water_bind=false;
+struct WaterPending {size_t first=0,end=0;uint32_t descriptor=0,frame=0;uint64_t seq=0;bool armed=false;} water_pending;
+size_t water_scope_first=0;
+struct WaterEntry {uint64_t token,lifetime,asset,input;uint32_t descriptor,bone_offset,z;};
+std::unordered_multimap<uint32_t,WaterEntry> water_words,water_prev;
+// Exact packet words: the original builders store each polygon's four table indices to scratchpad 0x1F8003EC/
+// 0x1F8003F0 before its packet words; the PGXP store ring replays that order, so a packet word written while
+// those indices were current and equal to one index's wobbled value belongs to that index.
+struct WaterAddress {uint64_t token;uint32_t value;const WaterEntry* entry;};
+std::unordered_map<uint32_t,WaterAddress> water_addr,water_addr_prev;
+std::deque<WaterEntry> water_entries,water_entries_prev; // stable storage for WaterAddress::entry
+int water_window=-1; // diag PSX_X_WATER_WINDOW: 0 = this submission's scopes, 1 = the previous one's
+const std::unordered_multimap<uint32_t,WaterEntry>& water_lookup() {
+    if(water_window<0) {const char* e=std::getenv("PSX_X_WATER_WINDOW");water_window=e && e[0]=='0' ? 0 : 1;}
+    return water_window ? water_prev : water_words;
+}
+std::atomic<uint64_t> water_amb_class[5]{};
+std::atomic<uint64_t> water_rejected{0},water_confirmed{0},water_overwritten{0},water_seam{0},water_depth{0},water_exact{0},water_exact_amb{0},water_exact_noindex{0},water_exact_used{0},water_exact_other{0},water_scopes{0},water_ring_lost{0};
+std::atomic<uint64_t> water_wobbled{0},water_plain{0},water_resolved{0},water_ambiguous{0},water_unmatched{0};
+inline bool same_water_vertex(const WaterEntry& a,const WaterEntry& b) {
+    return a.lifetime==b.lifetime && a.asset==b.asset && a.input==b.input && a.descriptor==b.descriptor &&
+        a.bone_offset==b.bone_offset;
+}
+// The original wobble (0x8001F434) for one table entry, for the frame word 0x800EC350 it reads.
+uint32_t water_wobble(uint32_t xy,uint32_t z,uint32_t frame) {
+    const int32_t y=int16_t(xy>>16),depth=int16_t(z&0xFFFFu);
+    uint32_t a=frame+uint32_t((depth<0?depth+63:depth)>>6);
+    a=(a+uint32_t((y<0?y+3:y)>>2))&15u;
+    if(a>=8)a=15-a;
+    const uint32_t x=(xy+(a>>1))&0xFFFFu,yy=((xy>>16)+(a>>2))&0xFFFFu;
+    return x | yy<<16;
+}
+void water_flush() {
+    if(!water_pending.armed)return;
+    water_pending.armed=false;
+    // Only a scope the original wobble actually ran on (its SH stores at 8001F4A8/8001F4B8 are in the store
+    // ring after this scope's projection); every other scope keeps the original behaviour exactly.
+    const PGXPStoreRecord* ring=nullptr;uint32_t cap=0;const uint64_t seq=pgxp_store_ring(&ring,&cap);
+    if(!ring || !cap || seq<water_pending.seq || seq-water_pending.seq>cap) {++water_ring_lost;return;}
+    {
+        bool wobbled=false;
+        for(uint64_t q=water_pending.seq;q<seq && !wobbled;++q) {
+            const PGXPStoreRecord& r=ring[q%cap];
+            wobbled=r.seq==q && (r.pc==0x8001F4A8u || r.pc==0x8001F4B8u);
+        }
+        if(!wobbled)return;
+        ++water_scopes;
+    }
+    const size_t end=std::min(water_pending.end,writing->batches.size());
+    std::unordered_map<uint32_t,std::pair<uint32_t,const WaterEntry*>> by_index; // table index -> (value, entry)
+    for(size_t k=water_pending.first;k<end;++k) {
+        const Batch& b=writing->batches[k];
+        if(b.kind!=Skeletal || b.descriptor!=water_pending.descriptor)continue;
+        for(unsigned i=0;i<b.vertex_count && i<3;++i) {
+            const uint32_t address=0x800E7D00u+(b.vertex+i)*8u;
+            if(!ram(address,4,4))continue;
+            const uint32_t now=psx_mod_read_word(address),native=b.native_xy[i];
+            const uint64_t token=b.source+i;
+            if(pgxp_load_source(address,now)==token)continue; // not rewritten: its packets keep the source
+            // Rewritten by the wobble (now == predicted), or overwritten since by a later unhooked
+            // projection; the packets were built before that, from the predicted value.
+            const uint32_t predicted=water_wobble(native,b.native_z[i],water_pending.frame);
+            if(now==predicted)++water_confirmed;else ++water_overwritten;
+            const int dx=int(int16_t(predicted&0xFFFFu))-int(int16_t(native&0xFFFFu));
+            const int dy=int(int16_t(predicted>>16))-int(int16_t(native>>16));
+            if(dx<0 || dx>3 || dy!=(dx>>1)) {++water_rejected;continue;}
+            uint64_t use=token;
+            if(dx || dy) {
+                Batch d{};
+                d.source=next_source;d.kind=Subdivision;d.vertex_count=1;
+                d.parents[0]=d.parents[1]=token;d.edge_style=3;
+                d.local[0]=uint32_t(dx);d.local[1]=uint32_t(dy);
+                d.native_xy[0]=predicted;d.native_z[0]=b.native_z[i];
+                SourceRecord& record=source_records[(next_source>>2)%MaxBatches];
+                record.batch=d;record.copied_submission=UINT64_MAX;
+                use=next_source;next_source+=4;++water_wobbled;
+            } else ++water_plain;
+            if(now==predicted)pgxp_tag_word_source(address,now,use);
+            const WaterEntry entry{use,b.lifetime,b.asset,
+                uint64_t(b.input[i*2])<<16 | (b.input[i*2+1]&0xFFFFu),b.descriptor,b.bone<<8 | uint32_t(dx)<<4 | uint32_t(dy),b.native_z[i]&0xFFFFu};
+            water_words.emplace(predicted,entry);
+            water_entries.push_back(entry);
+            by_index.emplace(b.vertex+i,std::make_pair(predicted,&water_entries.back()));
+        }
+    }
+    if(by_index.empty())return;
+    uint32_t index[4]={~0u,~0u,~0u,~0u};
+    for(uint64_t q=water_pending.seq;q<seq;++q) {
+        const PGXPStoreRecord& r=ring[q%cap];
+        if(r.seq!=q)continue;
+        const uint32_t a=r.addr&0x1FFFFFFFu;
+        if(a==0x1F8003ECu) {index[0]=r.value&0xFFFFu;index[1]=r.value>>16;continue;}
+        if(a==0x1F8003F0u) {index[2]=r.value&0xFFFFu;index[3]=r.value>>16;continue;}
+        if((r.op!=0x2B && r.op!=0x3A) || a>=0x00200000u || (a&3u))continue;
+        const WaterEntry* hit=nullptr;bool ambiguous=false;
+        for(uint32_t j:index) {
+            const auto it=by_index.find(j);
+            if(it==by_index.end() || it->second.first!=r.value)continue;
+            if(hit && hit->token!=it->second.second->token && !same_water_vertex(*hit,*it->second.second))ambiguous=true;
+            else if(!hit)hit=it->second.second;
+        }
+        // Two corners of one polygon on the same wobbled pixel (a collapsed edge): either is that point now.
+        if(hit) {water_addr[a]=WaterAddress{hit->token,r.value,hit};++(ambiguous ? water_exact_amb : water_exact);}
+        else if(water_words.count(r.value))++water_exact_noindex;
+    }
+}
+// Untagged corners of one polygon packet: all resolve to one water source vertex each, or none are changed.
+// Several candidates with one value (seams, coincident pixels) are narrowed to the bones the packet's other
+// corners use; a corner that stays ambiguous leaves the packet untouched (drawn natively, as before).
+void water_resolve(Packet& p,const uint32_t* words,unsigned n,unsigned stride,unsigned& valid) {
+    const WaterEntry* pick[4]{};std::vector<const WaterEntry*> options[4];
+    std::vector<std::pair<uint64_t,uint32_t>> bones; // (lifetime, bone) used by this packet
+    for(unsigned i=0;i<n;++i) {
+        if(p.source[i]) {
+            const Batch& b=source_records[(p.source[i]>>2)%MaxBatches].batch;
+            if(b.kind==Skeletal)bones.push_back({b.lifetime,b.bone});
+            continue;
+        }
+        {
+            water_lookup();const auto& exact=water_window ? water_addr_prev : water_addr;
+            const auto e=exact.find((p.address+4*(1+i*stride))&0x1FFFFFFFu);
+            if(e!=exact.end() && e->second.value==words[1+i*stride]) {
+                pick[i]=e->second.entry;options[i].push_back(e->second.entry);
+                bones.push_back({pick[i]->lifetime,pick[i]->bone_offset>>8});++water_exact_used;continue;
+            }
+        }
+        {
+            const auto& other=water_window ? water_addr : water_addr_prev;
+            const auto e=other.find((p.address+4*(1+i*stride))&0x1FFFFFFFu);
+            if(e!=other.end() && e->second.value==words[1+i*stride])++water_exact_other;
+        }
+        const auto range=water_lookup().equal_range(words[1+i*stride]);
+        if(range.first==range.second) {++water_unmatched;return;}
+        for(auto it=range.first;it!=range.second;++it) {
+            bool seen=false;
+            for(const auto* o:options[i])if(same_water_vertex(*o,it->second)) {seen=true;break;}
+            if(!seen)options[i].push_back(&it->second);
+        }
+        if(options[i].size()==1) {pick[i]=options[i][0];bones.push_back({pick[i]->lifetime,pick[i]->bone_offset>>8});}
+    }
+    for(unsigned pass=0;pass<2;++pass)for(unsigned i=0;i<n;++i) {
+        if(p.source[i] || pick[i])continue;
+        const WaterEntry* only=nullptr;unsigned matches=0;
+        for(const auto* o:options[i])
+            for(const auto& b:bones)if(b.first==o->lifetime && b.second==(o->bone_offset>>8)) {
+                if(!only || !same_water_vertex(*only,*o)) {only=o;++matches;}
+                break;
+            }
+        if(matches==1) {pick[i]=only;bones.push_back({only->lifetime,only->bone_offset>>8});}
+    }
+    // Still several with one screen value: coincident pixels of front and back surfaces. A polygon's corners lie
+    // close in depth, so take the candidate nearest the depth of the packet's known corners when clearly nearer.
+    {
+        double zsum=0;unsigned zn=0;
+        for(unsigned i=0;i<n;++i) {
+            if(p.source[i]) {
+                const Batch& b=source_records[(p.source[i]>>2)%MaxBatches].batch;
+                const unsigned c=unsigned(p.source[i]&3);
+                if(c<3) {zsum+=double(b.native_z[c]&0xFFFFu);++zn;}
+            } else if(pick[i]) {zsum+=pick[i]->z;++zn;}
+        }
+        if(zn)for(unsigned i=0;i<n;++i) {
+            if(p.source[i] || pick[i] || options[i].size()<2)continue;
+            const double ref=zsum/zn;const WaterEntry* best=nullptr;double d1=1e30,d2=1e30;
+            for(const auto* o:options[i]) {
+                const double d=std::abs(double(o->z)-ref);
+                if(d<d1) {d2=d1;d1=d;best=o;} else if(d<d2)d2=d;
+            }
+            if(best && d2>=2*d1+8) {pick[i]=best;++water_depth;}
+        }
+    }
+    // Still several: a skinned seam (vertices of two bones of one model welded at one screen point and depth)
+    // moves as one point; take the first. Different models or depths stay ambiguous.
+    for(unsigned i=0;i<n;++i) {
+        if(p.source[i] || pick[i])continue;
+        bool seam=!options[i].empty();
+        for(const auto* o:options[i])
+            seam=seam && o->lifetime==options[i][0]->lifetime && o->descriptor==options[i][0]->descriptor &&
+                o->z==options[i][0]->z && (o->bone_offset&0xFFu)==(options[i][0]->bone_offset&0xFFu);
+        if(seam) {pick[i]=options[i][0];++water_seam;}
+    }
+    for(unsigned i=0;i<n;++i)if(!p.source[i] && !pick[i]) {
+        ++water_ambiguous;
+        const auto& o=options[i];
+        if(o.size()>1) {
+            unsigned cls=0;
+            if(o[1]->lifetime!=o[0]->lifetime || o[1]->descriptor!=o[0]->descriptor)cls=0;
+            else if(o[1]->z!=o[0]->z)cls=1;
+            else if((o[1]->bone_offset&0xFFu)!=(o[0]->bone_offset&0xFFu))cls=2;
+            else if(o[1]->bone_offset!=o[0]->bone_offset)cls=3;
+            else cls=4;
+            ++water_amb_class[cls];
+        }
+        return;
+    }
+    for(unsigned i=0;i<n;++i)if(pick[i] && !retain_source(pick[i]->token))return;
+    for(unsigned i=0;i<n;++i)if(pick[i]) {p.source[i]=pick[i]->token;++valid;++water_resolved;}
 }
 // PSX_X_INTERP_LINES (default OFF): single GP0 lines (0x40-0x47 mono,
 // 0x50-0x57 shaded) are drawn in the interpolated image instead of forcing the
@@ -443,6 +656,8 @@ void capture_list(uint32_t head) {
                                 p.q[i]=1.0/depth;
                         }
                     }
+                    if (interp_water_bind && valid < n && !water_lookup().empty())
+                        water_resolve(p, writing->commands.data() + p.first, n, stride, valid);
                     if (valid == n) ++writing->mapped;
                     else if (valid) ++writing->partial;
                     else ++writing->unknown;
@@ -500,6 +715,7 @@ void capture_ui(Frame& frame) {
         if(packet.ui)for(unsigned i=0;i<n;++i) {packet.ui_x[i]+=offset_x;packet.ui_y[i]+=offset_y;}
     }
 }
+void bind_probe(const Frame& f); // ape_presentation_sample.inc (diag)
 void finish(CPUState* cpu, uint32_t) {
     if (!open) return;
     observed_cpu=cpu;
@@ -512,7 +728,12 @@ void finish(CPUState* cpu, uint32_t) {
         // own the same widget placement. This never executes guest drawing.
         gpu_ws_prepass_linked_list(cpu->gpr[4]);
     }
+    water_flush();
     capture_list(cpu->gpr[4]);
+    bind_probe(*writing);
+    water_prev.swap(water_words);water_words.clear();
+    water_addr_prev.swap(water_addr);water_addr.clear();
+    water_entries_prev.swap(water_entries);water_entries.clear();
     if(gpu_capture)capture_ui(*writing);
     {
         // Submission rate per ~5 s window (each one queues a full-VRAM snapshot).
@@ -588,9 +809,13 @@ void enter(CPUState* cpu, uint32_t pc) {
         !ram(s.spans, s.bones * 12, 2) || !ram(s.vertices, 8, 4)) {
         ++writing->rejected; return;
     }
-    scope = s;scope_bind(cpu);
+    scope = s;scope_bind(cpu);water_scope_first=writing->batches.size();
 }
-void leave(CPUState* cpu, uint32_t pc) { projection_scopes.erase(projection_frame(cpu));scope={};scope_event=pc; }
+void leave(CPUState* cpu, uint32_t pc) {
+    if(interp_water_bind && pc==0x80016B8Cu && open && scope.descriptor && !scope.rigid)
+        {const PGXPStoreRecord* ring=nullptr;uint32_t cap=0;
+        water_pending={water_scope_first,writing->batches.size(),scope.descriptor,psx_mod_read_word(0x800EC350u),pgxp_store_ring(&ring,&cap),true};}
+    projection_scopes.erase(projection_frame(cpu));scope={};scope_event=pc; }
 bool capture(CPUState* cpu, uint32_t bone, uint32_t vertex, uint32_t local,
              const uint32_t* input = nullptr, unsigned count = 3,
              const uint32_t* indices = nullptr, unsigned fifo = 0) {
@@ -915,6 +1140,21 @@ struct GeometryDraws {
     uint8_t skipped_ops[8]{};
     const char* error="";
 };
+// diag (PSX_X_BIND_PROBE=1): screen distance between each sampled vertex and its newer native position, for
+// water-wobble sources vs all other sources. A wrong source shows as a large outlier; a right one moves at most
+// about half of one logic frame's motion. Printed with [interp] as water_check.
+std::atomic<uint64_t> wc_n[2]{},wc_far[2]{};std::atomic<int64_t> wc_sum[2]{},wc_max[2]{};
+bool water_check_enabled() {static int e=-1;if(e<0){const char* v=std::getenv("PSX_X_BIND_PROBE");e=v && v[0]=='1';}return e!=0;}
+void water_check(uint64_t token,const PsxPresentationSample& s,const PsxPresentationCamera& c,const GpuDrawingEnvironment& env,double nx,double ny) {
+    if(s.view[2]<=0)return;
+    const Batch& b=source_records[(token>>2)%MaxBatches].batch;
+    const unsigned w=(b.source==(token&~uint64_t(3)) && b.kind==Subdivision && b.edge_style==3)?1:0;
+    const double x=c.focal_x*s.view[0]/s.view[2]+c.center_x+env.area.offset_x;
+    const double y=c.focal_y*s.view[1]/s.view[2]+c.center_y+env.area.offset_y;
+    const double d=std::hypot(x-nx,y-ny);
+    ++wc_n[w];wc_sum[w]+=int64_t(d*100);if(d>12)++wc_far[w];
+    int64_t m=wc_max[w].load();const int64_t dv=int64_t(d*100);while(dv>m && !wc_max[w].compare_exchange_weak(m,dv)){}
+}
 bool build_geometry_draws(const Frame& f,const GeometrySamples* geometry,GeometryDraws& draws) {
     if(!f.texture_version) {draws.error="no GPU snapshot";return false;}
     auto& triangles=draws.triangles;auto& materials=draws.materials;
@@ -1085,6 +1325,7 @@ bool build_geometry_draws(const Frame& f,const GeometrySamples* geometry,Geometr
                 const auto point=geometry->vertices.find(p.source[vertex]);
                 if(point==geometry->vertices.end()) {qualified=false;break;}
                 sampled[k]=point->second;sampled[k].identity=uint64_t(p.address)+1;
+                if(water_check_enabled())water_check(p.source[vertex],point->second,geometry->camera,env,v[vertex].x-p.fraction_x[vertex],v[vertex].y-p.fraction_y[vertex]);
                 sampled[k].resource=resource;sampled[k].flags=t.flags;
                 sampled[k].rgba=0;
                 for(unsigned component=0;component<4;++component)
@@ -1136,6 +1377,14 @@ void report_live() {
     for(unsigned i=0;i<256;++i)if(const auto c=skipped_unsupported_ops[i].load())std::fprintf(stderr," %02X=%llu",i,(unsigned long long)c);
     std::fputs(" | skipped_word_mismatch",stderr);
     for(unsigned i=0;i<256;++i)if(const auto c=skipped_word_mismatch_ops[i].load())std::fprintf(stderr," %02X=%llu",i,(unsigned long long)c);
+    if(interp_water_bind)std::fprintf(stderr," | water scopes=%llu exact=%llu exact_amb=%llu exact_noindex=%llu exact_other=%llu exact_used=%llu ring_lost=%llu depth=%llu seam=%llu confirmed=%llu overwritten=%llu rejected=%llu wobbled=%llu plain=%llu resolved=%llu ambiguous=%llu unmatched=%llu",
+        (unsigned long long)water_scopes.load(),(unsigned long long)water_exact.load(),(unsigned long long)water_exact_amb.load(),(unsigned long long)water_exact_noindex.load(),(unsigned long long)water_exact_other.load(),(unsigned long long)water_exact_used.load(),(unsigned long long)water_ring_lost.load(),(unsigned long long)water_depth.load(),(unsigned long long)water_seam.load(),(unsigned long long)water_confirmed.load(),(unsigned long long)water_overwritten.load(),(unsigned long long)water_rejected.load(),(unsigned long long)water_wobbled.load(),(unsigned long long)water_plain.load(),(unsigned long long)water_resolved.load(),
+        (unsigned long long)water_ambiguous.load(),(unsigned long long)water_unmatched.load());
+    if(water_check_enabled())for(unsigned w=0;w<2;++w)std::fprintf(stderr," | water_check %s n=%llu mean=%.2f max=%.2f far12=%llu",w?"water":"other",
+        (unsigned long long)wc_n[w].load(),wc_n[w].load()?wc_sum[w].load()/100.0/wc_n[w].load():0.0,wc_max[w].load()/100.0,(unsigned long long)wc_far[w].load());
+    if(interp_water_bind)std::fprintf(stderr," amb_model=%llu amb_z=%llu amb_offset=%llu amb_bone=%llu amb_input=%llu",
+        (unsigned long long)water_amb_class[0].load(),(unsigned long long)water_amb_class[1].load(),(unsigned long long)water_amb_class[2].load(),
+        (unsigned long long)water_amb_class[3].load(),(unsigned long long)water_amb_class[4].load());
     if(interp_lines)std::fprintf(stderr," | lines sampled=%llu native=%llu culled=%llu",(unsigned long long)line_sampled.load(),
         (unsigned long long)line_native.load(),(unsigned long long)line_culled.load());
     std::fputc('\n',stderr);std::fflush(stderr);
@@ -1589,6 +1838,9 @@ extern "C" int ape_geometry_control_frame_allowed(CPUState* cpu,uint32_t entry) 
 }
 PSX_MOD_CONSTRUCTOR(ape_register_presentation_capture) {
     {
+        const char* water=std::getenv("PSX_X_INTERP_WATER_BIND");
+        interp_water_bind=water && *water && std::strcmp(water,"0")!=0;
+        std::fprintf(stderr,"[interp] PSX_X_INTERP_WATER_BIND %s (water-line wobble of skeletal vertices keeps its source)\n",interp_water_bind?"ON":"OFF");
         const char* lines=std::getenv("PSX_X_INTERP_LINES");
         interp_lines=lines && *lines && std::strcmp(lines,"0")!=0;
         std::fprintf(stderr,"[interp] PSX_X_INTERP_LINES %s (GP0 lines drawn in interpolated frames)\n",interp_lines?"ON":"OFF");

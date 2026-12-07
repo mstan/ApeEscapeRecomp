@@ -274,6 +274,13 @@ bool sample_derived(uint64_t token,const std::unordered_map<uint64_t,const Batch
     for(uint64_t parent:edge.parents)if(!sample_derived(parent,sources,result,depth+1))return false;
     const auto a=result.vertices.at(edge.parents[0]),b=result.vertices.at(edge.parents[1]);
     if(a.view[2]<=0 || b.view[2]<=0)return false;
+    if(edge.edge_style==3) {
+        // PSX_X_INTERP_WATER_BIND: the original screen-space water wobble of this vertex (newer frame).
+        PsxPresentationSample out=a;
+        out.view[0]+=double(int32_t(edge.local[0]))*a.view[2]/result.camera.focal_x;
+        out.view[1]+=double(int32_t(edge.local[1]))*a.view[2]/result.camera.focal_y;
+        result.vertices.emplace(token,out);++result.derived;return true;
+    }
     const double za=std::max(164.0,a.view[2]),zb=std::max(164.0,b.view[2]);
     PsxPresentationSample out{};out.view[2]=(za+zb)*.5;
     for(unsigned k=0;k<2;++k)out.view[k]=(a.view[k]*za/a.view[2]+b.view[k]*zb/b.view[2])*.5;
@@ -698,6 +705,13 @@ bool fast_sample_derived(uint64_t token,const FastFrame& frame,GeometrySamples& 
     for(uint64_t parent:edge.parents)if(!fast_sample_derived(parent,frame,result,depth+1))return false;
     const auto a=result.vertices.at(edge.parents[0]),b=result.vertices.at(edge.parents[1]);
     if(a.view[2]<=0 || b.view[2]<=0)return false;
+    if(edge.edge_style==3) {
+        // PSX_X_INTERP_WATER_BIND: the original screen-space water wobble of this vertex (newer frame).
+        PsxPresentationSample out=a;
+        out.view[0]+=double(int32_t(edge.local[0]))*a.view[2]/result.camera.focal_x;
+        out.view[1]+=double(int32_t(edge.local[1]))*a.view[2]/result.camera.focal_y;
+        result.vertices.emplace(token,out);++result.derived;return true;
+    }
     const double za=std::max(164.0,a.view[2]),zb=std::max(164.0,b.view[2]);
     PsxPresentationSample out{};out.view[2]=(za+zb)*.5;
     for(unsigned k=0;k<2;++k)out.view[k]=(a.view[k]*za/a.view[2]+b.view[k]*zb/b.view[2])*.5;
@@ -962,3 +976,146 @@ struct InterpPhasesInit {
 // Test accessor: is this phase interpolated with the current switch state.
 extern "C" int ape_presentation_phase_interpolated(uint32_t phase) {return interp_phase_allowed_x(phase)?1:0;}
 namespace {
+// diag (PSX_X_BIND_PROBE=1, log only): at DrawOTag, why skeletal packets carry no source tag.
+// For frames that have original-domain skeletal batches but no packet token resolving to a skeletal batch
+// (<=2 lines/s) and for normal frames (<=1 line/5 s): polygon vertex counts by tag state, whether untagged
+// XY words equal a skeletal native_xy (value copy that lost its tag) or not (rewritten), the nearest skeletal
+// XY offset, and the PGXP store ring's latest store into those words (pc/op/reg/source shadow) as a histogram.
+void bind_probe(const Frame& f) {
+    static int enabled=-1;
+    if(enabled<0) {const char* e=std::getenv("PSX_X_BIND_PROBE");enabled=e && e[0]=='1';
+        std::fprintf(stderr,"[x] PSX_X_BIND_PROBE=%s (diag)\n",enabled?"ON":"OFF");}
+    if(!enabled)return;
+    std::unordered_map<uint64_t,const Batch*> by_source;
+    for(const auto& b:f.batches)by_source.emplace(b.source,&b);
+    unsigned dom1=0;bool sk_tok=false;
+    for(const auto& b:f.batches)if(b.kind==Skeletal && b.root_domain==1 && b.lifetime)++dom1;
+    for(const auto& p:f.packets)for(uint64_t t:p.source)if(t) {
+        const auto it=by_source.find(t&~uint64_t(3));
+        if(it!=by_source.end() && it->second->kind==Skeletal)sk_tok=true;
+    }
+    unsigned water_tok=0;
+    for(const auto& p:f.packets)for(uint64_t t:p.source)if(t) {
+        const auto it=by_source.find(t&~uint64_t(3));
+        if(it!=by_source.end() && it->second->kind==Subdivision && it->second->edge_style==3)++water_tok;
+    }
+    const bool has_ref=camera_reference(f)!=nullptr;
+    if(!dom1)return;
+    const bool miss=!has_ref;
+    static uint64_t last_miss=0,last_hit=0;const uint64_t now=SDL_GetTicks();
+    if(miss ? (last_miss && now-last_miss<500) : (last_hit && now-last_hit<5000))return;
+    (miss?last_miss:last_hit)=now;
+    std::unordered_map<uint32_t,const Batch*> xy;
+    for(const auto& b:f.batches)if(b.kind==Skeletal)for(unsigned i=0;i<b.vertex_count && i<3;++i)xy.emplace(b.native_xy[i],&b);
+    // latest store per word address
+    const PGXPStoreRecord* ring=nullptr;uint32_t cap=0;const uint64_t seq=pgxp_store_ring(&ring,&cap);
+    std::unordered_map<uint32_t,const PGXPStoreRecord*> latest;
+    if(ring && cap) {
+        const uint64_t n=std::min<uint64_t>(seq,cap);latest.reserve(size_t(n/4));
+        for(uint64_t k=0;k<n;++k) {const PGXPStoreRecord& r=ring[(seq-1-k)%cap];latest.emplace(r.addr&0x1FFFFFFCu,&r);}
+    }
+    static unsigned water_dump=0;
+    unsigned un_water=0,tag_sk=0,tag_other=0,un_match=0,un_nomatch=0,polys=0,polys_untagged=0;
+    std::map<std::tuple<uint32_t,unsigned,unsigned,unsigned>,unsigned> hist_un,hist_sk; // pc,op,reg,src_live
+    std::map<std::pair<int,int>,unsigned> offsets;
+    std::map<unsigned,unsigned> ops_un;
+    // Origin of untagged packet words: the latest SWC2 (GTE projection store) of the same value elsewhere.
+    std::unordered_map<uint32_t,const PGXPStoreRecord*> gte_by_value;
+    if(ring && cap)for(uint64_t k=0;k<std::min<uint64_t>(seq,cap);++k) {
+        const PGXPStoreRecord& r=ring[(seq-1-k)%cap];
+        if(r.op==0x3A)gte_by_value.emplace(r.value,&r);
+    }
+    std::map<std::pair<uint32_t,unsigned>,unsigned> origin; // (pc of the projection store, op of packet) -> count
+    unsigned printed=0;char samples[1024];samples[0]=0;size_t used=0;
+    for(const auto& p:f.packets) {
+        const uint32_t* w=f.commands.data()+p.first;const unsigned op=w[0]>>24;
+        if((op&0xE0u)!=0x20u)continue;
+        const unsigned n=(op&8u)?4u:3u,stride=1u+((op&16u)?1u:0u)+((op&4u)?1u:0u);
+        if(p.words!=n*stride+((op&16u)?0u:1u))continue;
+        ++polys;bool any=false;
+        for(unsigned i=0;i<n;++i) {
+            const uint32_t word=w[1+i*stride],addr=(p.address+4*(1+i*stride))&0x1FFFFFFCu;
+            const auto rec=latest.find(addr);
+            const auto key=[&](){return rec==latest.end()?std::make_tuple(0u,0u,0u,9u):
+                std::make_tuple(rec->second->pc,unsigned(rec->second->op),unsigned(rec->second->reg),unsigned(rec->second->src_live));};
+            if(p.source[i]) {
+                any=true;const auto it=by_source.find(p.source[i]&~uint64_t(3));
+                if(it!=by_source.end() && it->second->kind==Skeletal) {++tag_sk;++hist_sk[key()];}
+                else ++tag_other;
+                continue;
+            }
+            {const auto g=gte_by_value.find(word);++origin[{g==gte_by_value.end()?0u:g->second->pc,op}];}
+            ++ops_un[op];++hist_un[key()];if(water_lookup().count(word))++un_water;
+            if(xy.count(word))++un_match;
+            else {
+                ++un_nomatch;
+                const int x=(int(word&2047)^1024)-1024,y=(int((word>>16)&2047)^1024)-1024;
+                int best=1<<30,bx=0,by=0;
+                for(const auto& e:xy) {
+                    const int ex=(int(e.first&2047)^1024)-1024,ey=(int((e.first>>16)&2047)^1024)-1024;
+                    const int d=std::abs(x-ex)+std::abs(y-ey);
+                    if(d<best) {best=d;bx=x-ex;by=y-ey;}
+                }
+                if(best<=16)++offsets[{bx,by}];else ++offsets[{9999,9999}];
+            }
+            if(printed<6 && used<sizeof samples-160) {
+                int live=0;uint32_t value=0,flags=0;int32_t x16=0,y16=0;uint16_t z=0;
+                const int have=pgxp_debug_shadow(0,addr,&live,&value,&flags,&x16,&y16,&z);
+                used+=std::snprintf(samples+used,sizeof samples-used," {a=%06X w=%08X op=%02X m=%d sh=%d/%d v=%08X f=%X st=%08X/%02X/%u/%u}",
+                    addr,word,op,int(xy.count(word)),have,live,value,flags,
+                    rec==latest.end()?0u:rec->second->pc,rec==latest.end()?0u:unsigned(rec->second->op),
+                    rec==latest.end()?0u:unsigned(rec->second->reg),rec==latest.end()?0u:unsigned(rec->second->src_live));
+                ++printed;
+            }
+        }
+        if(!any)++polys_untagged;
+        if(miss && water_dump<8) {
+            unsigned hits=0;for(unsigned i=0;i<n;++i)if(!p.source[i] && water_lookup().count(w[1+i*stride]))++hits;
+            if(hits && hits<n) {
+                ++water_dump;
+                std::fprintf(stderr,"[water-dump] op=%02X addr=%06X",op,p.address);
+                for(unsigned i=0;i<n;++i) {
+                    const uint32_t word=w[1+i*stride];int best=1<<30,bx=0,by=0;
+                    for(const auto& e:water_lookup()) {
+                        const int d=std::abs(int16_t(word)-int16_t(e.first))+std::abs(int16_t(word>>16)-int16_t(e.first>>16));
+                        if(d<best) {best=d;bx=int16_t(word)-int16_t(e.first);by=int16_t(word>>16)-int16_t(e.first>>16);}
+                    }
+                    int sk=-1;for(const auto& e:xy) {const int d=std::abs(int16_t(word)-int16_t(e.first))+std::abs(int16_t(word>>16)-int16_t(e.first>>16));if(sk<0||d<sk)sk=d;}
+                    std::fprintf(stderr," [%08X tok=%llx in=%d near=%d,%d sk_d=%d]",word,(unsigned long long)p.source[i],int(water_lookup().count(word)),bx,by,sk);
+                }
+                std::fputc(10,stderr);
+            }
+        }
+    }
+    std::fprintf(stderr,"[bindprobe] t=%.3fs %s serial=%llu sk_tok=%d water_tok=%u dom1=%u skel_xy=%zu polys=%u untagged_polys=%u vtx tag_sk=%u tag_other=%u un_match=%u un_nomatch=%u un_water=%u words=%zu ring=%llu",
+        now/1000.0,miss?"MISS":"hit",(unsigned long long)f.serial,int(sk_tok),water_tok,dom1,xy.size(),polys,polys_untagged,tag_sk,tag_other,un_match,un_nomatch,un_water,water_lookup().size(),(unsigned long long)seq);
+    std::fputs(" | un_ops",stderr);for(const auto& e:ops_un)std::fprintf(stderr," %02X=%u",e.first,e.second);
+    const auto top=[](const char* label,const std::map<std::tuple<uint32_t,unsigned,unsigned,unsigned>,unsigned>& h,unsigned limit) {
+        std::vector<std::pair<unsigned,std::tuple<uint32_t,unsigned,unsigned,unsigned>>> v;
+        for(const auto& e:h)v.push_back({e.second,e.first});
+        std::sort(v.begin(),v.end(),[](const auto& a,const auto& b){return a.first>b.first;});
+        std::fputs(label,stderr);
+        for(unsigned k=0;k<v.size() && k<limit;++k)std::fprintf(stderr," %08X/%02X/r%u/L%u=%u",std::get<0>(v[k].second),
+            std::get<1>(v[k].second),std::get<2>(v[k].second),std::get<3>(v[k].second),v[k].first);
+    };
+    top(" | un_store",hist_un,12);top(" | sk_store",hist_sk,6);
+    {
+        // Every store into the skeletal vertex table (0x800E7D00..) or the scratchpad table in the last 80k stores.
+        std::map<std::tuple<uint32_t,unsigned,unsigned,unsigned>,unsigned> tbl,spad;
+        if(ring && cap)for(uint64_t k=0;k<std::min<uint64_t>(seq,std::min<uint64_t>(cap,80000));++k) {
+            const PGXPStoreRecord& r=ring[(seq-1-k)%cap];const uint32_t a=r.addr&0x1FFFFFFFu;
+            const auto key=std::make_tuple(r.pc,unsigned(r.op),unsigned(r.reg),unsigned(r.src_live));
+            if(a>=0x000E7D00u && a<0x000F7D00u)++tbl[key];
+            else if(a>=0x1F800000u && a<0x1F800400u)++spad[key];
+        }
+        top(" | tbl_store",tbl,10);top(" | spad_store",spad,8);
+    }
+    {
+        std::vector<std::pair<unsigned,std::pair<uint32_t,unsigned>>> v;for(const auto& e:origin)v.push_back({e.second,e.first});
+        std::sort(v.begin(),v.end(),[](const auto& a,const auto& b){return a.first>b.first;});
+        std::fputs(" | un_origin",stderr);
+        for(size_t k=0;k<v.size() && k<12;++k)std::fprintf(stderr," %08X/op%02X=%u",v[k].second.first,v[k].second.second,v[k].first);
+    }
+    std::fputs(" | nomatch_off",stderr);{unsigned k=0;for(const auto& e:offsets)if(k++<10)std::fprintf(stderr," %d,%d=%u",e.first.first,e.first.second,e.second);}
+    std::fprintf(stderr," |%s\n",samples);std::fflush(stderr);
+}
