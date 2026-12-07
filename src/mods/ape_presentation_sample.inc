@@ -1554,7 +1554,7 @@ std::atomic<bool> interp_shot_hold{false};
 std::atomic<uint32_t> interp_shot_recover{0};
 struct ShotState {
     uint64_t epoch=0,last_serial=0;uint32_t last_phase=~0u;
-    bool held=false,last_shown=false,have=false;uint32_t ok_run=0;
+    bool held=false,last_shown=false,have=false,last_cut=false;uint32_t ok_run=0;
     uint64_t verdict_serial=0;bool verdict_shown=false;
 };
 ShotState shot_state;
@@ -1577,11 +1577,11 @@ bool shot_decide(ShotState& st,bool hold_on,uint32_t recover,uint64_t epoch,uint
     if(!shown && raw_ok)++ss.held;
     if(shown)++ss.shown;
     // flicker: a change of the shown state inside a shot; a gap counts as native shown in between
-    if(st.have && !boundary) {
+    if(st.have && !boundary && !st.last_cut) { // the pair right after a cut starts the new shot
         if(gap) ss.flips+=(st.last_shown?1:0)+(shown?1:0);
         else if(shown!=st.last_shown) ++ss.flips;
     }
-    st.epoch=epoch;st.last_serial=new_serial;st.last_phase=new_phase;st.last_shown=shown;st.have=true;
+    st.epoch=epoch;st.last_serial=new_serial;st.last_phase=new_phase;st.last_shown=shown;st.have=true;st.last_cut=cut;
     return shown;
 }
 void shot_report() {
@@ -2204,6 +2204,15 @@ extern "C" int ape_presentation_shot_selftest() {
     // epoch change (title reset) is a boundary
     st=ShotState{};pair(true,0,false);
     check(shot_decide(st,true,0,2,s,s+1,0,0,true,false),15);
+    // flip counting: a cut and the first pair after it are not flicker; a held pair inside the shot is one flip
+    st=ShotState{};for(auto& x:shot_stats)x=ShotStats{};
+    pair(true,0,true);pair(true,0,true);pair(true,0,false,true);pair(true,0,true);pair(true,0,true);
+    check(shot_stats[0].flips==0 && shot_stats[0].cuts==1,16);
+    pair(true,0,false);pair(true,0,true);pair(true,0,true);
+    check(shot_stats[0].flips==1 && shot_stats[0].held==2,17);
+    st=ShotState{};for(auto& x:shot_stats)x=ShotStats{};
+    pair(false,0,true);pair(false,0,false);pair(false,0,true);pair(false,0,true,false,0,1);
+    check(shot_stats[0].flips==4 && shot_stats[0].gaps==1,18);   // OFF: on, off, on, (gap = off), on
     for(auto& x:shot_stats)x=ShotStats{};
     return fail;
 }
