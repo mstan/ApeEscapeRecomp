@@ -719,6 +719,7 @@ void capture_ui(Frame& frame) {
 void bind_probe(const Frame& f); // ape_presentation_sample.inc (diag)
 void append_overlay_packets(Frame& frame); // ape_presentation_sample.inc (PSX_X_INTERP_OVERLAY_PRIMS)
 void assign_instances(Frame& f); // ape_presentation_sample.inc (PSX_X_INTERP_INSTANCE_KEY)
+bool interp_skip_empty_submission(const Frame& f); // ape_presentation_sample.inc (PSX_X_INTERP_EMPTY_SKIP)
 void finish(CPUState* cpu, uint32_t) {
     if (!open) return;
     observed_cpu=cpu;
@@ -758,6 +759,7 @@ void finish(CPUState* cpu, uint32_t) {
     mapped += writing->mapped; partial += writing->partial;
     unknown += writing->unknown; invalid_lists += writing->invalid_list;
     if(gpu_capture) {
+        if(interp_skip_empty_submission(*writing)) {writing->clear(serial);open=true;return;}
         Frame* completed=writing.release();writing=std::make_unique<Frame>();
         writing->clear(++serial);open=true;
         // Snapshot cost (synchronous on Vulkan: forced batch flushes + pack + VRAM copy
