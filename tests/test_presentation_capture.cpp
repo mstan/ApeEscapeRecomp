@@ -84,12 +84,16 @@ extern "C" uint64_t SDL_GetTicks(void) {return 0;}
 extern "C" void psx_diag_frame_add_interp_ns(uint64_t) {}
 // PSX_X_INTERP_FAST live switch: the test drives it directly (VERIFY = fast result + original compare).
 static psx_live_handler interp_fast_handler=nullptr,interp_phases_handler=nullptr;
+static std::map<std::string,psx_live_handler>& scene_handler_map() {static std::map<std::string,psx_live_handler> m;return m;} // cutscene helper switches (registered during static init)
+#define scene_handlers scene_handler_map()
 extern "C" int psx_live_register(const char* key,psx_live_handler handler) {
     if(!std::strcmp(key,"PSX_X_INTERP_FAST"))interp_fast_handler=handler;
     if(!std::strcmp(key,"PSX_X_INTERP_PHASES"))interp_phases_handler=handler;
+    scene_handlers[key]=handler;
     return 0;
 }
 extern "C" int ape_presentation_phase_interpolated(uint32_t phase);
+extern "C" int ape_presentation_scene_selftest();
 extern "C" double ape_presentation_reproject_selftest();
 extern "C" void ape_presentation_fast_stats(uint64_t*,uint64_t*,uint64_t*,uint64_t*);
 extern "C" void gpu_get_drawing_environment(GpuDrawingEnvironment* out) {*out={};out->area.right=383;out->area.top=fake_env_y;out->area.bottom=fake_env_y+239;out->area.offset_x=5;out->area.offset_y=fake_env_y+7;}
@@ -233,6 +237,23 @@ int main() {
      assert(interp_phases_handler("x",msg,sizeof msg)==-1);
      assert(interp_phases_handler("0",msg,sizeof msg)==0 && std::strstr(msg,"OFF (was ON)"));
      assert(!ape_presentation_phase_interpolated(11) && !ape_presentation_phase_interpolated(13));}
+    // Cutscene switches (OFF by default): each adds only its own phases; live keys; scene-cut + empty-skip logic.
+    {char msg[160];
+     const std::pair<const char*,std::vector<uint32_t>> sets[]={{"PSX_X_INTERP_INTRO",{1,24,25}},{"PSX_X_INTERP_MENUS",{7}},
+         {"PSX_X_INTERP_TITLE",{0}},{"PSX_X_INTERP_CATCH",{8,16,18,19,20}}};
+     for(const auto& s:sets) {
+         assert(scene_handlers.count(s.first));
+         assert(scene_handlers[s.first]("1",msg,sizeof msg)==0 && std::strstr(msg,"ON (was OFF)"));
+         for(uint32_t p=0;p<256;++p) {
+             const bool want=(p>=2 && p<=6) || std::find(s.second.begin(),s.second.end(),p)!=s.second.end();
+             assert(ape_presentation_phase_interpolated(p)==int(want));
+         }
+         assert(scene_handlers[s.first]("2",msg,sizeof msg)==-1);
+         assert(scene_handlers[s.first]("0",msg,sizeof msg)==0 && std::strstr(msg,"OFF (was ON)"));
+     }
+     for(uint32_t p=0;p<256;++p)assert(ape_presentation_phase_interpolated(p)==(p>=2 && p<=6));
+     assert(scene_handlers.count("PSX_X_INTERP_SCENE_CUT") && scene_handlers.count("PSX_X_INTERP_EMPTY_SKIP"));
+     const int st=ape_presentation_scene_selftest();if(st)std::cerr<<"scene selftest check "<<st<<" failed"<<std::endl;assert(st==0);}
     // PSX_X_INTERP_REPROJECT: native corner -> world -> camera round trip is exact (with and without view_linear).
     {const double e=ape_presentation_reproject_selftest();assert(e>=0 && e<1e-6);}
     geometry_control_contract();

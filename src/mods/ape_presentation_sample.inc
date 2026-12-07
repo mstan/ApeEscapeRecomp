@@ -300,6 +300,38 @@ struct SplitClock {
     uint64_t t=interp_now_ns();
     void lap(unsigned stage) {const uint64_t now=interp_now_ns();interp_split[stage].add(now-t);t=now;}
 };
+// ---- cutscene camera cuts (helper cutscene, session 20261206-s4) ---------------------------------
+// The guard below (1536 units / 45 degrees in one 30 Hz update) catches doorway and respawn cuts. Scripted
+// cutscene cameras (level fly-in, catch sequences, boss intros) also cut between shots that are close
+// together, which the fixed guard lets through: the interpolated frame would show a view from between the
+// two shots. PSX_X_INTERP_SCENE_CUT (OFF by default; live key) adds a motion-continuity test: a pair whose
+// camera step is far larger than the step of the previous adjacent pair (and larger than a small floor) is a
+// cut. Applied in every phase (a real cut is a cut everywhere); in phase 3 play the camera follows Spike and
+// steps stay continuous, so it only fires at true jumps. PSX_X_INTERP_CUT_DIAG=1 logs [interp-cam] per pair.
+std::atomic<bool> interp_scene_cut_on{false};
+bool interp_cut_diag=false;
+struct CutHistory {uint64_t serial=0;double distance=0,turn=0;bool cut=false;} cut_history;
+std::atomic<uint64_t> scene_cuts{0};
+bool interp_scene_cut(const Frame& old_frame,const Frame& new_frame,const PsxPresentationCamera&,const PsxPresentationCamera&,
+                      double distance,double turn) {
+    const CutHistory prev=cut_history;
+    if(prev.serial && prev.serial==new_frame.serial)return prev.cut; // same pair again (another alpha)
+    bool cut=false;
+    // Previous pair must be the adjacent one (its newer frame = our older frame) and not itself a cut;
+    // otherwise there is no motion history and no verdict.
+    const bool have=prev.serial && prev.serial==old_frame.serial && !prev.cut;
+    if(interp_scene_cut_on.load(std::memory_order_relaxed) && have) {
+        const double dist_limit=std::max(96.0,6.0*prev.distance+32.0);
+        const double turn_limit=std::max(0.10,6.0*prev.turn+0.035);
+        cut=distance>dist_limit || turn>turn_limit;
+    }
+    cut_history={new_frame.serial,distance,turn,cut};
+    if(cut)++scene_cuts;
+    if(interp_cut_diag)std::fprintf(stderr,"[interp-cam] t=%.3fs serial=%llu phase=%u/%u dist=%.1f turn=%.4f prev=%s%.1f/%.4f%s\n",
+        SDL_GetTicks()/1000.0,(unsigned long long)new_frame.serial,old_frame.phase,new_frame.phase,distance,turn,
+        have?"":"(none)",prev.distance,prev.turn,cut?" CUT":"");
+    return cut;
+}
 bool geometry_samples_original(const Frame& old_frame,const Frame& new_frame,double alpha,GeometrySamples& result) {
     const auto fail=[&](const char* reason) {result.error=reason;return false;};
     SplitClock split;
@@ -335,6 +367,7 @@ bool geometry_samples_original(const Frame& old_frame,const Frame& new_frame,dou
         }
         if(na>0 && nb>0)dot/=std::sqrt(na*nb);
         const double turn=2*std::acos(std::min(1.0,std::abs(dot)));
+        if(interp_scene_cut(old_frame,new_frame,old_camera,new_camera,std::sqrt(distance),turn))return fail("scene camera cut");
         if(std::sqrt(distance)>1536 || turn>0.7854)return fail("camera cut");
     }
     double old_inverse[9]={1,0,0,0,1,0,0,0,1},new_inverse[9]={1,0,0,0,1,0,0,0,1};
@@ -651,6 +684,7 @@ void fast_pair_build(FastPair& p,const Frame& old_frame,const Frame& new_frame) 
         }
         if(na>0 && nb>0)dot/=std::sqrt(na*nb);
         const double turn=2*std::acos(std::min(1.0,std::abs(dot)));
+        if(interp_scene_cut(old_frame,new_frame,old_camera,new_camera,std::sqrt(distance),turn))return fail("scene camera cut");
         if(std::sqrt(distance)>1536 || turn>0.7854)return fail("camera cut");
     }
     double old_inverse[9]={1,0,0,0,1,0,0,0,1},new_inverse[9]={1,0,0,0,1,0,0,0,1};
@@ -1282,8 +1316,13 @@ bool append_interp_line(const Frame& f,const GeometrySamples* geometry,const Gpu
 // are redirected here by the function-like macro below (the lambda's declaration `interpolated_phase=` is not a
 // macro call), so the contract file stays byte-identical. OFF => exactly the original set {2,3,4,5,6}.
 std::atomic<bool> interp_extra_phases{false};
+// Cutscene/menu phases (helper cutscene, session 20261206-s4): a bit per phase code, set by the
+// cutscene switches (see "PSX_X_INTERP_SCENES" below) and by the diag list
+// PSX_X_INTERP_PHASE_LIST="a,b,c". 0 (default) = unchanged behaviour.
+std::atomic<uint64_t> interp_scene_phase_mask{0};
 inline bool interp_phase_allowed_x(uint32_t phase) {
     if(phase==3 || phase==2 || phase==4 || phase==5 || phase==6)return true;
+    if(phase<64 && (interp_scene_phase_mask.load(std::memory_order_relaxed)>>phase&1))return true;
     return (phase==11 || phase==13) && interp_extra_phases.load(std::memory_order_relaxed);
 }
 #define interpolated_phase(phase_value) interp_phase_allowed_x(phase_value)
@@ -1301,11 +1340,150 @@ struct InterpPhasesInit {
             interp_extra_phases.load()?"ON":"OFF");
         std::fflush(stderr);
         psx_live_register("PSX_X_INTERP_PHASES",interp_phases_live);
+        {
+            const char* v=std::getenv("PSX_X_INTERP_SCENE_CUT");
+            interp_scene_cut_on=v && *v && std::strcmp(v,"0")!=0;
+            std::fprintf(stderr,"[interp] PSX_X_INTERP_SCENE_CUT %s (camera step far above the previous step = cut, shown native; live key PSX_X_INTERP_SCENE_CUT=0|1)\n",
+                interp_scene_cut_on.load()?"ON":"OFF");
+            psx_live_register("PSX_X_INTERP_SCENE_CUT",[](const char* value,char* msg,size_t cap)->int {
+                if(!value || (std::strcmp(value,"0") && std::strcmp(value,"1")))return -1;
+                const bool on=value[0]=='1',was=interp_scene_cut_on.exchange(on);
+                std::snprintf(msg,cap,"scene camera cut test %s (was %s)",on?"ON":"OFF",was?"ON":"OFF");return 0;});
+            const char* d=std::getenv("PSX_X_INTERP_CUT_DIAG");
+            interp_cut_diag=d && *d=='1';
+            if(interp_cut_diag)std::fprintf(stderr,"[interp] PSX_X_INTERP_CUT_DIAG ON (diag: [interp-cam] line per pair)\n");
+            std::fflush(stderr);
+        }
+        if(const char* list=std::getenv("PSX_X_INTERP_PHASE_LIST")) {
+            uint64_t mask=0;
+            for(const char* p=list;*p;) {char* end=nullptr;const long v=std::strtol(p,&end,10);if(end==p){++p;continue;}
+                if(v>=0 && v<64)mask|=1ull<<v;p=end;}
+            interp_scene_phase_mask|=mask;
+            std::fprintf(stderr,"[interp] PSX_X_INTERP_PHASE_LIST %s (diag: extra interpolated phases, mask %016llx)\n",list,(unsigned long long)mask);
+            std::fflush(stderr);
+        }
     }
 } interp_phases_init;
+// ---- cutscene / menu phase switches (helper cutscene, session 20261206-s4) -------------------------
+// Each switch adds game phases (byte 0x800F447C) to the interpolated set; OFF by default, boot line, live key.
+// The per-pair guards stay in force in these phases exactly as in play (pair adjacency, display binding,
+// world-camera binding, rigid camera, camera cut), so screens without a 3D camera (text, black, 2D) stay native.
+//   PSX_X_INTERP_INTRO  phases 1, 24, 25: level entry (fade-in from black, fly-in camera, Spike's arrival).
+//   PSX_X_INTERP_MENUS  phase 7: Time Station stage select (3D level models, era camera moves) and the screens
+//                       around it (Natalie's info screens are 2D/blank and stay native through the guards).
+//   PSX_X_INTERP_TITLE  phase 0: title and the in-engine opening scenes (Specter, monkeys, Spike); needs
+//                       PSX_X_INTERP_EMPTY_SKIP (the opening submits an empty second list every frame).
+//   PSX_X_INTERP_CATCH  phases 16, 18, 19, 20, 8: monkey catch and the level-clear sequence.
+struct SceneSwitch {const char* key;uint64_t mask;const char* what;std::atomic<bool> on{false};};
+SceneSwitch scene_switches[]={
+    {"PSX_X_INTERP_INTRO",(1ull<<1)|(1ull<<24)|(1ull<<25),"phases 1/24/25 = level entry fade-in, fly-in camera, arrival"},
+    {"PSX_X_INTERP_MENUS",(1ull<<7),"phase 7 = stage select menu"},
+    {"PSX_X_INTERP_TITLE",(1ull<<0),"phase 0 = title + in-engine opening scenes"},
+    {"PSX_X_INTERP_CATCH",(1ull<<16)|(1ull<<18)|(1ull<<19)|(1ull<<20)|(1ull<<8),"phases 16/18/19/20/8 = monkey catch + level clear"},
+};
+uint64_t scene_list_mask=0; // PSX_X_INTERP_PHASE_LIST (diag), boot only
+void scene_mask_update() {
+    uint64_t m=scene_list_mask;
+    for(auto& s:scene_switches)if(s.on.load())m|=s.mask;
+    interp_scene_phase_mask=m;
+}
+int scene_switch_live(SceneSwitch& s,const char* value,char* msg,size_t cap) {
+    if(!value || (std::strcmp(value,"0") && std::strcmp(value,"1")))return -1;
+    const bool on=value[0]=='1',was=s.on.exchange(on);scene_mask_update();
+    std::snprintf(msg,cap,"%s %s (was %s): %s",s.key,on?"ON":"OFF",was?"ON":"OFF",s.what);return 0;
+}
+// PSX_X_INTERP_EMPTY_SKIP (OFF by default; live key): a submitted list with no GP0 words at all, drawn into the
+// same draw area as the previous kept submission, changes no pixel. Some scenes submit one every frame after the
+// real list (opening cutscene, Natalie screens), so every adjacent pair is (scene, empty) or (empty, scene) and
+// fails the display/camera binding. ON: such a submission is not kept as a frame for pairing (the native GPU still
+// executes it as always; only the presentation capture ignores it), so pairs become (scene N, scene N+1).
+std::atomic<bool> interp_empty_skip{false};
+std::atomic<uint64_t> empty_skipped{0};
+bool empty_area_valid=false;GpuDrawArea empty_last_area{};
+// Called from finish() for every completed submission (gpu capture on); true = drop it (reuse its serial).
+bool interp_skip_empty_submission(const Frame& f) {
+    {
+        // [interp-scene] 5 s line (only when one of this helper's switches is on): skipped submissions, cuts.
+        static uint64_t win_ms=0;const uint64_t now_ms=SDL_GetTicks();
+        if(!win_ms)win_ms=now_ms;
+        if(now_ms-win_ms>=5000) {
+            win_ms=now_ms;
+            if(interp_empty_skip.load() || interp_scene_cut_on.load() || interp_scene_phase_mask.load()) {
+                std::fprintf(stderr,"[interp-scene] t=%.1fs phase=%u empty_skipped=%llu scene_cuts=%llu mask=%016llx\n",now_ms/1000.0,f.phase,
+                    (unsigned long long)empty_skipped.exchange(0),(unsigned long long)scene_cuts.exchange(0),(unsigned long long)interp_scene_phase_mask.load());
+                std::fflush(stderr);
+            }
+        }
+    }
+    const auto& a=f.environment.area;
+    const bool same=empty_area_valid && a.left==empty_last_area.left && a.top==empty_last_area.top &&
+        a.right==empty_last_area.right && a.bottom==empty_last_area.bottom;
+    if(interp_empty_skip.load(std::memory_order_relaxed) && f.commands.empty() && f.packets.empty() && !f.invalid_list &&
+        !f.overflow && same) {++empty_skipped;return true;}
+    empty_last_area=a;empty_area_valid=true;return false;
+}
+struct SceneSwitchInit {
+    SceneSwitchInit() {
+        for(auto& s:scene_switches) {
+            const char* v=std::getenv(s.key);s.on=v && *v && std::strcmp(v,"0")!=0;
+            std::fprintf(stderr,"[interp] %s %s (%s; live key %s=0|1)\n",s.key,s.on.load()?"ON":"OFF",s.what,s.key);
+        }
+        scene_list_mask=interp_scene_phase_mask.load();scene_mask_update();
+        psx_live_register("PSX_X_INTERP_INTRO",[](const char* v,char* m,size_t c)->int {return scene_switch_live(scene_switches[0],v,m,c);});
+        psx_live_register("PSX_X_INTERP_MENUS",[](const char* v,char* m,size_t c)->int {return scene_switch_live(scene_switches[1],v,m,c);});
+        psx_live_register("PSX_X_INTERP_TITLE",[](const char* v,char* m,size_t c)->int {return scene_switch_live(scene_switches[2],v,m,c);});
+        psx_live_register("PSX_X_INTERP_CATCH",[](const char* v,char* m,size_t c)->int {return scene_switch_live(scene_switches[3],v,m,c);});
+        const char* e=std::getenv("PSX_X_INTERP_EMPTY_SKIP");interp_empty_skip=e && *e && std::strcmp(e,"0")!=0;
+        std::fprintf(stderr,"[interp] PSX_X_INTERP_EMPTY_SKIP %s (empty same-area submissions are not paired; live key PSX_X_INTERP_EMPTY_SKIP=0|1)\n",
+            interp_empty_skip.load()?"ON":"OFF");
+        psx_live_register("PSX_X_INTERP_EMPTY_SKIP",[](const char* value,char* msg,size_t cap)->int {
+            if(!value || (std::strcmp(value,"0") && std::strcmp(value,"1")))return -1;
+            const bool on=value[0]=='1',was=interp_empty_skip.exchange(on);
+            std::snprintf(msg,cap,"empty same-area submissions skipped %s (was %s)",on?"ON":"OFF",was?"ON":"OFF");return 0;});
+        std::fflush(stderr);
+    }
+} scene_switch_init;
 } // namespace (reopened below)
 // Test accessor: is this phase interpolated with the current switch state.
 extern "C" int ape_presentation_phase_interpolated(uint32_t phase) {return interp_phase_allowed_x(phase)?1:0;}
+// Test accessor (cutscene helper): scene-cut verdicts and empty-submission skipping on synthetic frames.
+// Returns 0 when every expectation holds, else the number of the first failed check. Restores the switches.
+extern "C" int ape_presentation_scene_selftest() {
+    const bool cut_was=interp_scene_cut_on.exchange(true),skip_was=interp_empty_skip.exchange(true);
+    int fail=0;const auto check=[&](bool ok,int id){if(!ok && !fail)fail=id;};
+    std::unique_ptr<Frame> f[8];for(auto& p:f)p=std::make_unique<Frame>();
+    for(unsigned i=0;i<8;++i)f[i]->serial=1000+i;
+    PsxPresentationCamera c{};cut_history={};
+    // steady motion 50 units/step, then a 400 unit jump (cut), then the next shot moving 30 units/step
+    check(!interp_scene_cut(*f[0],*f[1],c,c,50,0.01),1);  // no history: no verdict
+    check(!interp_scene_cut(*f[1],*f[2],c,c,52,0.01),2);
+    check(!interp_scene_cut(*f[2],*f[3],c,c,330,0.01),3); // 330 < 6*52+32=344: not a cut
+    check(interp_scene_cut(*f[3],*f[4],c,c,4000,0.01),4); // jump far above the previous step: cut
+    check(interp_scene_cut(*f[3],*f[4],c,c,4000,0.01),5); // same pair again: same verdict
+    check(!interp_scene_cut(*f[4],*f[5],c,c,30,0.01),6);  // first pair after a cut: no history, no verdict
+    check(!interp_scene_cut(*f[5],*f[6],c,c,31,0.01),7);
+    check(interp_scene_cut(*f[6],*f[7],c,c,31,0.9),8);    // sudden 0.9 rad turn after 0.01: cut
+    cut_history={};
+    interp_scene_cut_on=false;
+    check(!interp_scene_cut(*f[0],*f[1],c,c,10,0.01) && !interp_scene_cut(*f[1],*f[2],c,c,9000,3.0),9); // OFF: never
+    cut_history={};
+    // empty submissions: dropped only with no words, same area as the last kept one
+    empty_area_valid=false;
+    f[0]->environment.area={0,0,383,239,0,0};f[0]->commands={0xE1000000u};f[0]->packets.resize(1);
+    check(!interp_skip_empty_submission(*f[0]),10);
+    f[1]->environment.area=f[0]->environment.area;
+    check(interp_skip_empty_submission(*f[1]),11);                       // empty, same area: skipped
+    f[2]->environment.area={0,256,383,495,0,256};
+    check(!interp_skip_empty_submission(*f[2]),12);                      // empty, other area: kept
+    f[3]->environment.area=f[2]->environment.area;f[3]->commands={0x02000000u,0,0};f[3]->packets.resize(1);
+    check(!interp_skip_empty_submission(*f[3]),13);                      // words (fill): kept
+    interp_empty_skip=false;
+    f[4]->environment.area=f[3]->environment.area;
+    check(!interp_skip_empty_submission(*f[4]),14);                      // OFF: kept
+    empty_area_valid=false;
+    interp_scene_cut_on=cut_was;interp_empty_skip=skip_was;
+    return fail;
+}
 namespace {
 // diag (playtest, session 20261206-s4): which polygons of the newest published frame carry no source token
 // (= drawn at the newer frame's native position in an interpolated image, i.e. they move at 30 Hz).
