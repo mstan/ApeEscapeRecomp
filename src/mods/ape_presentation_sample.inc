@@ -1551,11 +1551,11 @@ uint64_t interp_fast_total[3]{}; // compares, builds, reuses since boot (the win
 // "flips" = shown native<->interpolated changes inside a shot (not at a cut/phase change) = visible flicker.
 extern "C" int psx_live_register(const char* key,int (*handler)(const char* value,char* msg,size_t msg_cap));
 std::atomic<bool> interp_shot_hold{false};
-std::atomic<uint32_t> interp_shot_recover{0};
+std::atomic<uint32_t> interp_shot_recover{30};
 std::atomic<uint64_t> sprite_guarded{0}; // PSX_X_INTERP_SPRITE_GUARD refusals (below)
 struct ShotState {
     uint64_t epoch=0,last_serial=0;uint32_t last_phase=~0u;
-    bool held=false,last_shown=false,have=false,last_cut=false,shown_in_shot=false;uint32_t ok_run=0;
+    bool held=false,last_shown=false,have=false,last_cut=false,shown_in_shot=false;uint32_t ok_run=0,releases=0;
     uint64_t verdict_serial=0;bool verdict_shown=false;
 };
 ShotState shot_state;
@@ -1571,11 +1571,17 @@ bool shot_decide(ShotState& st,bool hold_on,uint32_t recover,uint64_t epoch,uint
     const bool gap=st.have && !boundary && st.last_serial!=old_serial; // pairs in between were native (early refusal)
     if(gap)++ss.gaps;
     if(boundary || shot_play_phase(new_phase)) {st.held=false;st.ok_run=0;}
-    if(boundary)st.shown_in_shot=false;
+    if(boundary) {st.shown_in_shot=false;st.releases=0;}
     // a native pair only holds the shot once it has shown interpolated pairs (a shot that starts native and then
     // turns interpolated switches once, at its start; no flicker)
     if((gap || (!raw_ok && !cut)) && !shot_play_phase(new_phase) && st.shown_in_shot) {st.held=true;st.ok_run=0;}
-    if(raw_ok) {++st.ok_run;if(st.held && recover && st.ok_run>recover)st.held=false;}
+    // Release: a held shot turns interpolated again after more than `recover` consecutive good pairs (default 30 =
+    // 1 s of 30 Hz game frames). Each further release in the same shot needs twice as many (30, 60, 120, 240 max),
+    // so a shot that keeps failing settles native instead of alternating. Without a release, screens with no cut
+    // (stage select browsing, results) stayed native for minutes after one refusal at their start (user log
+    // 20261207_070442: ph7 87 s and ph8 held with every pair ok).
+    if(raw_ok) {++st.ok_run;
+        if(st.held && recover && st.ok_run>(recover<<std::min<uint32_t>(st.releases,3u))) {st.held=false;++st.releases;}}
     const bool shown=raw_ok && !(hold_on && st.held);
     if(!shown && raw_ok)++ss.held;
     if(shown) {++ss.shown;st.shown_in_shot=true;}
@@ -1765,8 +1771,8 @@ struct SpriteGuardInit {SpriteGuardInit() {
 }} sprite_guard_init;
 struct ShotHoldInit {ShotHoldInit() {
     const char* v=std::getenv("PSX_X_INTERP_SHOT_HOLD");interp_shot_hold=v && *v && std::strcmp(v,"0")!=0;
-    const char* r=std::getenv("PSX_X_INTERP_SHOT_HOLD_RECOVER");interp_shot_recover=r && *r ? uint32_t(std::max(0,std::atoi(r))) : 0u;
-    std::fprintf(stderr,"[interp] PSX_X_INTERP_SHOT_HOLD %s (outside play a shot with a native pair stays native until the next cut/phase change; recover after %u good pairs, 0 = never; live key PSX_X_INTERP_SHOT_HOLD=0|1)\n",
+    const char* r=std::getenv("PSX_X_INTERP_SHOT_HOLD_RECOVER");interp_shot_recover=r && *r ? uint32_t(std::max(0,std::atoi(r))) : 30u;
+    std::fprintf(stderr,"[interp] PSX_X_INTERP_SHOT_HOLD %s (outside play a shot with a native pair stays native until the next cut/phase change or until %u good pairs in a row, doubling per release in the shot, 0 = never; PSX_X_INTERP_SHOT_HOLD_RECOVER=n; live key PSX_X_INTERP_SHOT_HOLD=0|1)\n",
         interp_shot_hold.load()?"ON":"OFF",interp_shot_recover.load());
     std::fflush(stderr);
     psx_live_register("PSX_X_INTERP_SHOT_HOLD",[](const char* value,char* msg,size_t cap)->int {
@@ -2317,6 +2323,12 @@ extern "C" int ape_presentation_shot_selftest() {
     check(pair(true,0,true,false,2) && !pair(true,0,false,false,2),12);
     check(!pair(true,0,true,false,2) && !pair(true,0,true,false,2),13);
     check(pair(true,0,true,false,2),14);
+    // the second release in the same shot needs twice as many good pairs (2 -> 4)
+    check(!pair(true,0,false,false,2) && !pair(true,0,true,false,2) && !pair(true,0,true,false,2) && !pair(true,0,true,false,2),25);
+    check(!pair(true,0,true,false,2) && pair(true,0,true,false,2),26);
+    // a cut resets the release count (first release again after 2)
+    check(!pair(true,0,false,true,2) && pair(true,0,true,false,2) && !pair(true,0,false,false,2),27);
+    check(!pair(true,0,true,false,2) && !pair(true,0,true,false,2) && pair(true,0,true,false,2),28);
     // epoch change (title reset) is a boundary
     st=ShotState{};pair(true,0,false);
     check(shot_decide(st,true,0,2,s,s+1,0,0,true,false),15);
