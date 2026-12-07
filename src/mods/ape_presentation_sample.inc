@@ -267,7 +267,7 @@ using VertexKey=std::tuple<uint64_t,uint32_t,uint32_t,uint32_t,uint32_t,uint32_t
 struct VertexRef { const Batch* batch=nullptr;unsigned corner=0;bool ambiguous=false;bool drawn=false; };
 using VertexMap=std::map<VertexKey,VertexRef>;
 VertexKey vertex_key(const Batch& b,unsigned corner) {
-    return {b.lifetime,b.descriptor&0x1FFFFFFFu,b.asset,b.bone,b.source_vertex[corner],b.kind};
+    return {b.lifetime^(uint64_t(b.instance)<<48),b.descriptor&0x1FFFFFFFu,b.asset,b.bone,b.source_vertex[corner],b.kind};
 }
 // PSX_X_INTERP_DRAWN_KEY (OFF by default; live key PSX_X_INTERP_DRAWN_KEY=0|1). A vertex key (object lifetime,
 // descriptor, asset, bone, vertex index) seen twice in one submission with different matrices was ambiguous, so
@@ -322,6 +322,30 @@ std::unordered_set<uint64_t> drawn_sources(const Frame& frame) {
             for(uint64_t token:found->second->parents)if(token)pending.push_back(token&~uint64_t(3));
     }
     return required;
+}
+// PSX_X_INTERP_INSTANCE_KEY (OFF by default; live key PSX_X_INTERP_INSTANCE_KEY=0|1). Some models are drawn
+// several times per frame from one object record: same lifetime, model, asset and bone, different matrices (the
+// Monkey Radar's 4 rotating parts 800EC160: 4 drawn copies per key, 48 of 64 differing in matrix; the HUD gadget
+// ring 800F4D20: 8 copies). Their vertex keys were ambiguous, so they stayed native (30 Hz) inside every
+// interpolated image. With the switch, each distinct matrix among the DRAWN batches of one (lifetime, model, asset,
+// bone, kind) gets an instance number in submission order (first copy 0), folded into the vertex key; copies that
+// are not drawn keep 0, so DRAWN_KEY's drawn-copy choice is unchanged. Assigned once per frame at capture end.
+// Pairs only when both frames have the copy; a reordered list would mismatch copies (not seen in measurements).
+std::atomic<bool> interp_instance_key{false};
+std::atomic<uint64_t> instance_batches{0},instance_frames{0};
+void assign_instances(Frame& f) {
+    if(!interp_instance_key.load(std::memory_order_relaxed))return;
+    const auto drawn=drawn_sources(f);
+    std::map<std::tuple<uint64_t,uint32_t,uint32_t,uint32_t,uint32_t>,std::vector<const uint32_t*>> seen;
+    uint64_t moved=0;
+    for(auto& b:f.batches) {
+        if(!(b.kind==Skeletal || b.kind==Rigid) || !b.lifetime || !drawn.count(b.source))continue;
+        auto& v=seen[std::make_tuple(b.lifetime,b.descriptor&0x1FFFFFFFu,b.asset,b.bone,b.kind)];
+        unsigned i=0;for(;i<v.size();++i)if(!std::memcmp(v[i],b.matrix,sizeof b.matrix))break;
+        if(i==v.size()) {if(v.size()>=255)continue;v.push_back(b.matrix);}
+        b.instance=i;if(i)++moved;
+    }
+    instance_batches+=moved;++instance_frames;
 }
 VertexMap vertex_map(const Frame& f,const Batch& ref) {
     VertexMap result;
@@ -1243,6 +1267,9 @@ void reproject_unknown(const Frame& f,const FastPair& p,GeometrySamples& result)
             (unsigned long long)reproject_packets.exchange(0),(unsigned long long)reproject_no_depth.exchange(0),
             (unsigned long long)reproject_fail.exchange(0),(unsigned long long)reproject_guarded.exchange(0),(unsigned long long)mp,mp?sum/1000.0/mp:0.0,
             reproject_shift_max_mpx.exchange(0)/1000.0,(unsigned long long)reproject_shift_over1.exchange(0),10);
+        if(interp_instance_key.load())
+            std::fprintf(stderr,"[interp-instance] t=%.1fs frames=%llu batches_with_copy_index=%llu%c",now_ms/1000.0,
+                (unsigned long long)instance_frames.exchange(0),(unsigned long long)instance_batches.exchange(0),10);
         if(interp_swing_trail.load()) {
             const uint64_t sn=trail_shift_n.exchange(0),ss=trail_shift_sum_mpx.exchange(0);
             std::fprintf(stderr,"[interp-trail] t=%.1fs recorded=%llu rejected=%llu used=%llu heads=%llu moved=%llu no_old_head=%llu | mid-frame head shift px: n=%llu mean=%.2f max=%.2f%c",now_ms/1000.0,
@@ -1345,6 +1372,7 @@ int interp_flag_live(std::atomic<bool>& flag,const char* what,const char* value,
 }
 int interp_billboard_live(const char* v,char* m,size_t c) {return interp_flag_live(interp_billboard,"billboard re-projection",v,m,c);}
 int interp_gadget_fx_live(const char* v,char* m,size_t c) {return interp_flag_live(interp_gadget_fx,"gadget effect sprite re-projection",v,m,c);}
+int interp_instance_key_live(const char* v,char* m,size_t c) {return interp_flag_live(interp_instance_key,"multi-copy model instance keys",v,m,c);}
 int interp_swing_trail_live(const char* v,char* m,size_t c) {return interp_flag_live(interp_swing_trail,"Stun Club swing trail head interpolation",v,m,c);}
 int interp_polylines_live(const char* v,char* m,size_t c) {return interp_flag_live(interp_polylines,"polylines as native segments",v,m,c);}
 struct InterpTagsInit {
@@ -1359,6 +1387,9 @@ struct InterpTagsInit {
         const char* st=std::getenv("PSX_X_INTERP_SWING_TRAIL");interp_swing_trail=st && *st && std::strcmp(st,"0")!=0;
         std::fprintf(stderr,"[interp] PSX_X_INTERP_SWING_TRAIL %s (Stun Club swing trail re-projected, its head follows the interpolated blade; live key PSX_X_INTERP_SWING_TRAIL=0|1)%c",interp_swing_trail.load()?"ON":"OFF",10);
         psx_live_register("PSX_X_INTERP_SWING_TRAIL",interp_swing_trail_live);
+        const char* ik=std::getenv("PSX_X_INTERP_INSTANCE_KEY");interp_instance_key=ik && *ik && std::strcmp(ik,"0")!=0;
+        std::fprintf(stderr,"[interp] PSX_X_INTERP_INSTANCE_KEY %s (models drawn several times per frame from one record get per-copy vertex keys; live key PSX_X_INTERP_INSTANCE_KEY=0|1)%c",interp_instance_key.load()?"ON":"OFF",10);
+        psx_live_register("PSX_X_INTERP_INSTANCE_KEY",interp_instance_key_live);
         const char* c=std::getenv("PSX_X_INTERP_POLYLINES");interp_polylines=c && *c && std::strcmp(c,"0")!=0;
         std::fprintf(stderr,"[interp] PSX_X_INTERP_POLYLINES %s (GP0 polylines drawn as native segments instead of failing the image; live key PSX_X_INTERP_POLYLINES=0|1)%c",interp_polylines.load()?"ON":"OFF",10);
         std::fflush(stderr);
