@@ -74,6 +74,10 @@ mod_instruction_sites = [
     "0x8006FBFC",
     "0x8006FDAC",
     "0x80069B6C",
+    # gadgets s4 (PSX_X_INTERP_GADGET_FX, ape_presentation_sample.inc): Super Hoop sparkle packet end, Slingback
+    # Shooter reticle packet end.
+    "0x8006DFC4",
+    "0x8004B454",
 ]
 
 [runtime]

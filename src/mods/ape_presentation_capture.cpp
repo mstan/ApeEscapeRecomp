@@ -1803,6 +1803,9 @@ static const PSXModNativeInstructionAdapter CaptureAdapters[] = {
     {0x8006FBFCu,0xEA4E0000u,ring_vertex_projected},
     {0x8006FDACu,0x24A50028u,ring_packet_emitted},
     {0x80069B6Cu,0x8E220004u,billboard_emitted},
+    // gadgets s4 (ape_presentation_sample.inc; inert unless PSX_X_INTERP_GADGET_FX).
+    {0x8006DFC4u,0x26520028u,hoop_sparkle_emitted},
+    {0x8004B454u,0x012B1824u,sling_reticle_emitted},
 
 };
 extern "C" int psx_game_text_native_ok(uint32_t);
