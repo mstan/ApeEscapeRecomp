@@ -1,7 +1,7 @@
 format_version = 5
 id = "ape.enhancement.widescreen"
 version = "1.0.0"
-name = "Ape Escape Widescreen"
+name = "Widescreen"
 author = "mstan"
 description = "Renders Ape Escape with a wider field of view using its game-specific projection, culling, UI, and title-dome hooks."
 resolver = "declarative"
