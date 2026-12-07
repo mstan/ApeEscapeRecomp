@@ -153,6 +153,8 @@ if(BUILD_TESTING)
     else()
         target_compile_options(ape_netplay_profile_test PRIVATE -UNDEBUG)
     endif()
+    # psx_sha256.h wraps recomp-mod-core (recomp_mod/sha256.h) since psxrecomp a343b085.
+    target_link_libraries(ape_netplay_profile_test PRIVATE recomp-mod-core::core)
     add_test(NAME ape_netplay_profile_test COMMAND ape_netplay_profile_test)
     add_executable(ape_prop_visibility_test tests/test_prop_visibility.c
         src/mods/ape_prop_visibility_plugin.c)
@@ -201,6 +203,7 @@ if(BUILD_TESTING)
         "${PSXRECOMP_ROOT}/runtime/include"
         "${PSXRECOMP_ROOT}/recompiler/lib/toml11"
     )
+    target_link_libraries(ape_preloaded_mods_test PRIVATE recomp-mod-core::core)
     add_test(
         NAME ape_preloaded_mods_test
         COMMAND "$<TARGET_FILE:ape_preloaded_mods_test>"
