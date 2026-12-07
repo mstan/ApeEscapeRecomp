@@ -1041,6 +1041,31 @@ void ring_packet_emitted(CPUState* cpu,uint32_t) {
     }
     billboard_record(packet,depth);++ring_packets;
 }
+// PSX_X_INTERP_GADGET_FX (OFF by default; live key PSX_X_INTERP_GADGET_FX=0|1). Gadget effect sprites built the same
+// way as the 0x80069920 sprites (one RTPS of the centre, corners = centre +- size/depth, written with plain SW), so
+// they carry no source token and no depth. Records the centre depth for all 4 corners into the billboard frames;
+// the packets are then re-projected through the camera change like PSX_X_INTERP_BILLBOARD records:
+//  - Super Hoop sparkles, routine 0x8006DD..: RTPS 0x8006DE10, SZ3>>2 stored at s3+4; hook 0x8006DFC4 (packet
+//    complete, packet = s2-0x24; checked: SZ3>>2 == word s3+4);
+//  - Slingback Shooter aim reticle, routine 0x8004B1..: RTPS via 0x80031330 (SXY to sp+0x18); hook 0x8004B454
+//    (packet complete, packet = t1; checked: SXY2 == word sp+0x18).
+// Their own animation stays 30 Hz (logic rate); only the camera-relative motion becomes 60 Hz.
+std::atomic<bool> interp_gadget_fx{false};
+std::atomic<uint64_t> gfx_recorded{0},gfx_rejected{0};
+void hoop_sparkle_emitted(CPUState* cpu,uint32_t) {
+    if(!open || !writing || !interp_gadget_fx.load(std::memory_order_relaxed))return;
+    const uint32_t packet=cpu->gpr[18]-0x24u,sz=cpu->gte_data[19]&0xFFFFu;
+    if(!ram(packet,40,4) || !ram(cpu->gpr[19]+4,4,4) || !sz || psx_mod_read_word(cpu->gpr[19]+4)!=(sz>>2)){++gfx_rejected;return;}
+    const double depth[4]={double(sz),double(sz),double(sz),double(sz)};
+    billboard_record(packet,depth);++gfx_recorded;
+}
+void sling_reticle_emitted(CPUState* cpu,uint32_t) {
+    if(!open || !writing || !interp_gadget_fx.load(std::memory_order_relaxed))return;
+    const uint32_t packet=cpu->gpr[9],sz=cpu->gte_data[19]&0xFFFFu,centre=cpu->gpr[29]+0x18u;
+    if(!ram(packet,40,4) || !ram(centre,4,4) || !sz || psx_mod_read_word(centre)!=cpu->gte_data[14]){++gfx_rejected;return;}
+    const double depth[4]={double(sz),double(sz),double(sz),double(sz)};
+    billboard_record(packet,depth);++gfx_recorded;
+}
 // Per-corner depths of a recorded packet of frame `f`; false when none.
 bool billboard_depth(const Frame& f,const Packet& packet,double depth[4]) {
     // The list drawn at a frame's DrawOTag was mostly built during the previous frame (double-buffered OT):
@@ -1074,7 +1099,7 @@ void reproject_unknown(const Frame& f,const FastPair& p,GeometrySamples& result)
         if(!unknown)continue;
         const bool all_depth=[&]{for(unsigned j=0;j<n;++j)if(!(packet.q[j]>0))return false;return true;}();
         bool billboard=false;double billboard_z[4]{};
-        if(interp_billboard.load(std::memory_order_relaxed) && n==4 && texture && !shaded) {
+        if((interp_billboard.load(std::memory_order_relaxed) || interp_gadget_fx.load(std::memory_order_relaxed)) && n==4 && texture && !shaded) {
             billboard=billboard_depth(f,packet,billboard_z);
             if(billboard)++bb_used;else if(!all_depth)++bb_missing;
         }
@@ -1115,6 +1140,9 @@ void reproject_unknown(const Frame& f,const FastPair& p,GeometrySamples& result)
             (unsigned long long)reproject_packets.exchange(0),(unsigned long long)reproject_no_depth.exchange(0),
             (unsigned long long)reproject_fail.exchange(0),(unsigned long long)reproject_guarded.exchange(0),(unsigned long long)mp,mp?sum/1000.0/mp:0.0,
             reproject_shift_max_mpx.exchange(0)/1000.0,(unsigned long long)reproject_shift_over1.exchange(0),10);
+        if(interp_gadget_fx.load())
+            std::fprintf(stderr,"[interp-tags] t=%.1fs gadget-fx recorded=%llu rejected=%llu%c",now_ms/1000.0,
+                (unsigned long long)gfx_recorded.exchange(0),(unsigned long long)gfx_rejected.exchange(0),10);
         if(interp_billboard.load())
             std::fprintf(stderr,"[interp-tags] t=%.1fs billboard recorded=%llu rejected=%llu used=%llu missing=%llu | ring vertices=%llu packets=%llu rejected=%llu%c",now_ms/1000.0,
                 (unsigned long long)bb_recorded.exchange(0),(unsigned long long)bb_rejected.exchange(0),(unsigned long long)bb_used.exchange(0),(unsigned long long)bb_missing.exchange(0),
@@ -1164,7 +1192,7 @@ bool geometry_samples(const Frame& old_frame,const Frame& new_frame,double alpha
             }
     }
     result=*fast; // shares the pair's vertex table (valid until the next sample of any pair)
-    if(ok && (interp_reproject.load(std::memory_order_relaxed) || interp_billboard.load(std::memory_order_relaxed)))reproject_unknown(new_frame,fast_pair,result);
+    if(ok && (interp_reproject.load(std::memory_order_relaxed) || interp_billboard.load(std::memory_order_relaxed) || interp_gadget_fx.load(std::memory_order_relaxed)))reproject_unknown(new_frame,fast_pair,result);
     gadget_diag(old_frame,new_frame,result,ok);
     return ok;
 }
@@ -1206,6 +1234,7 @@ int interp_flag_live(std::atomic<bool>& flag,const char* what,const char* value,
     std::snprintf(msg,cap,"%s %s (was %s)",what,on?"ON":"OFF",was?"ON":"OFF");return 0;
 }
 int interp_billboard_live(const char* v,char* m,size_t c) {return interp_flag_live(interp_billboard,"billboard re-projection",v,m,c);}
+int interp_gadget_fx_live(const char* v,char* m,size_t c) {return interp_flag_live(interp_gadget_fx,"gadget effect sprite re-projection",v,m,c);}
 int interp_polylines_live(const char* v,char* m,size_t c) {return interp_flag_live(interp_polylines,"polylines as native segments",v,m,c);}
 struct InterpTagsInit {
     InterpTagsInit() {
@@ -1213,6 +1242,9 @@ struct InterpTagsInit {
         std::fprintf(stderr,"[interp] PSX_X_INTERP_BILLBOARD %s (screen-space water rings re-projected at their centre depth; live key PSX_X_INTERP_BILLBOARD=0|1)%c",interp_billboard.load()?"ON":"OFF",10);
         std::fflush(stderr);
         psx_live_register("PSX_X_INTERP_BILLBOARD",interp_billboard_live);
+        const char* gfx=std::getenv("PSX_X_INTERP_GADGET_FX");interp_gadget_fx=gfx && *gfx && std::strcmp(gfx,"0")!=0;
+        std::fprintf(stderr,"[interp] PSX_X_INTERP_GADGET_FX %s (hoop sparkles + sling reticle re-projected at their centre depth; live key PSX_X_INTERP_GADGET_FX=0|1)%c",interp_gadget_fx.load()?"ON":"OFF",10);
+        psx_live_register("PSX_X_INTERP_GADGET_FX",interp_gadget_fx_live);
         const char* c=std::getenv("PSX_X_INTERP_POLYLINES");interp_polylines=c && *c && std::strcmp(c,"0")!=0;
         std::fprintf(stderr,"[interp] PSX_X_INTERP_POLYLINES %s (GP0 polylines drawn as native segments instead of failing the image; live key PSX_X_INTERP_POLYLINES=0|1)%c",interp_polylines.load()?"ON":"OFF",10);
         std::fflush(stderr);
