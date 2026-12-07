@@ -380,17 +380,111 @@ std::unordered_set<uint64_t> drawn_sources(const Frame& frame) {
 // Pairs only when both frames have the copy; a reordered list would mismatch copies (not seen in measurements).
 std::atomic<bool> interp_instance_key{false};
 std::atomic<uint64_t> instance_batches{0},instance_frames{0};
+// PSX_X_INTERP_INSTANCE_TRACK (OFF by default; live key PSX_X_INTERP_INSTANCE_TRACK=0|1; only acts with
+// PSX_X_INTERP_INSTANCE_KEY ON). The gold triangle coins (energy chips) are such multi-copy records: one record
+// (800F4D20, 800F4D30, ...) draws several coins per frame, each copy with its own matrix. Copies that are culled
+// (leaving the view while the camera turns or Spike walks, or a collected coin) shift the submission-order numbers of
+// every later copy, so copy k of the older frame was paired with a DIFFERENT coin of the newer frame: the in-between
+// images drew coins sliding/flipping between two coin positions (measured in Crumbling Castle while turning: per 5 s
+// 359 paired coin vertices moved > 256 units in one tick, 84 turned > 90 degrees; 0 when nothing is culled).
+// With the switch, a copy keeps its number across frames: each copy's world transform (its GTE matrix taken back
+// through its own camera words: origin and linear part) is compared with the previous frame's copies of the same
+// record. Same copy count and every copy's origin within InstanceTrackMaxStep units of the same-numbered copy: the
+// numbers stay as they were (rotation is not compared: fast bones and the radar parts keep pairing). Otherwise the
+// copies are matched greedily by origin distance + 256 x rotation difference (origins within InstanceTrackMaxStep);
+// a copy without a match gets a number no copy of the previous frame had (unpaired: it shows its newer position,
+// like any new object). A record seen for the first time numbers its copies in submission order (INSTANCE_KEY alone).
+std::atomic<bool> interp_instance_track{false};
+std::atomic<uint64_t> instance_track_matched{0},instance_track_fresh{0},instance_track_renumbered{0};
+constexpr double InstanceTrackMaxStep=512,InstanceTrackTurnWeight=256;
+struct TrackCopy {double origin[3],linear[9];uint32_t id;};
+struct TrackGroup {std::vector<TrackCopy> copies;uint64_t serial=0;};
+using TrackKey=std::tuple<uint64_t,uint32_t,uint32_t,uint32_t,uint32_t>;
+std::map<TrackKey,TrackGroup> instance_track_groups;uint64_t instance_track_epoch=0;
+bool inverse_linear(const double m[9],double out[9]);
+bool camera_lens(const Batch& ref,double scale[3]);
+// World transform of a batch's model matrix: camera v = C p + c, model v = M x + m (both after the lens), so the
+// copy's origin is C^-1 (m - c) and its linear part C^-1 M. Camera-independent for a copy that does not move.
+bool copy_world_transform(const Batch& b,double origin[3],double linear[9]) {
+    double lens[3];if(!camera_lens(b,lens))return false;
+    double c[9],ci[9],m[9],d[3];
+    for(unsigned i=0;i<9;++i) {
+        c[i]=double(int16_t(b.camera[i/2]>>((i&1)*16)))/4096.0/lens[i/3];
+        m[i]=double(int16_t(b.matrix[i/2]>>((i&1)*16)))/4096.0/lens[i/3];
+    }
+    for(unsigned i=0;i<3;++i)d[i]=(double(int32_t(b.matrix[5+i]))-double(int32_t(b.camera[5+i])))/lens[i];
+    if(!inverse_linear(c,ci))return false;
+    for(unsigned r=0;r<3;++r) {
+        origin[r]=0;for(unsigned k=0;k<3;++k)origin[r]+=ci[r*3+k]*d[k];
+        for(unsigned col=0;col<3;++col) {linear[r*3+col]=0;for(unsigned k=0;k<3;++k)linear[r*3+col]+=ci[r*3+k]*m[k*3+col];}
+    }
+    return true;
+}
+// Numbers this frame's copies of one record (cur, in submission order) from the previous frame's copies (prev).
+// ok[i]=false: no world transform (never matched). Returns ids; updates the counters.
+std::vector<uint32_t> track_copy_ids(const std::vector<TrackCopy>& prev,bool first_seen,std::vector<TrackCopy>& cur,const std::vector<bool>& ok) {
+    std::vector<uint32_t> ids(cur.size(),UINT32_MAX);
+    bool in_order=!first_seen && prev.size()==cur.size();
+    for(size_t i=0;in_order && i<cur.size();++i) {
+        double step=0;for(unsigned k=0;k<3;++k)step+=(cur[i].origin[k]-prev[i].origin[k])*(cur[i].origin[k]-prev[i].origin[k]);
+        in_order=ok[i] && std::sqrt(step)<InstanceTrackMaxStep;
+    }
+    if(first_seen) {for(size_t i=0;i<cur.size();++i)ids[i]=uint32_t(i);}
+    else if(in_order) {for(size_t i=0;i<cur.size();++i)ids[i]=prev[i].id;instance_track_matched+=cur.size();}
+    else {
+        struct Cand {double cost;uint32_t i,j;};std::vector<Cand> cand;
+        for(uint32_t i=0;i<cur.size();++i)if(ok[i])for(uint32_t j=0;j<prev.size();++j) {
+            double step=0,turn=0;
+            for(unsigned k=0;k<3;++k)step+=(cur[i].origin[k]-prev[j].origin[k])*(cur[i].origin[k]-prev[j].origin[k]);
+            for(unsigned k=0;k<9;++k)turn+=(cur[i].linear[k]-prev[j].linear[k])*(cur[i].linear[k]-prev[j].linear[k]);
+            step=std::sqrt(step);turn=std::sqrt(turn);
+            if(step<InstanceTrackMaxStep)cand.push_back({step+InstanceTrackTurnWeight*turn,i,j});
+        }
+        std::sort(cand.begin(),cand.end(),[](const Cand& a,const Cand& b){return a.cost<b.cost || (a.cost==b.cost && (a.i<b.i || (a.i==b.i && a.j<b.j)));});
+        std::vector<bool> used(prev.size(),false);
+        for(const Cand& c:cand)if(ids[c.i]==UINT32_MAX && !used[c.j]) {ids[c.i]=prev[c.j].id;used[c.j]=true;++instance_track_matched;}
+        uint32_t next=0;
+        const auto taken=[&](uint32_t id) {
+            for(const auto& p:prev)if(p.id==id)return true;
+            for(uint32_t x:ids)if(x==id)return true;
+            return false;
+        };
+        for(size_t i=0;i<cur.size();++i)if(ids[i]==UINT32_MAX) {
+            while(next<255 && taken(next))++next;
+            ids[i]=next<255?next:255;if(next<255)++next;++instance_track_fresh;
+        }
+    }
+    for(size_t i=0;i<cur.size();++i) {cur[i].id=ids[i];if(ids[i]!=i)++instance_track_renumbered;}
+    return ids;
+}
 void assign_instances(Frame& f) {
     if(!interp_instance_key.load(std::memory_order_relaxed))return;
     const auto drawn=drawn_sources(f);
-    std::map<std::tuple<uint64_t,uint32_t,uint32_t,uint32_t,uint32_t>,std::vector<const uint32_t*>> seen;
+    std::map<TrackKey,std::vector<const uint32_t*>> seen;
+    std::map<TrackKey,std::vector<Batch*>> members,all; // per group: first batch of each copy (submission order) / every batch
     uint64_t moved=0;
     for(auto& b:f.batches) {
         if(!(b.kind==Skeletal || b.kind==Rigid) || !b.lifetime || !drawn.count(b.source))continue;
-        auto& v=seen[std::make_tuple(b.lifetime,b.descriptor&0x1FFFFFFFu,b.asset,b.bone,b.kind)];
+        const TrackKey key=std::make_tuple(b.lifetime,b.descriptor&0x1FFFFFFFu,b.asset,b.bone,b.kind);
+        auto& v=seen[key];
         unsigned i=0;for(;i<v.size();++i)if(!std::memcmp(v[i],b.matrix,sizeof b.matrix))break;
-        if(i==v.size()) {if(v.size()>=255)continue;v.push_back(b.matrix);}
-        b.instance=i;if(i)++moved;
+        if(i==v.size()) {if(v.size()>=255)continue;v.push_back(b.matrix);members[key].push_back(&b);}
+        b.instance=i;if(i)++moved;all[key].push_back(&b);
+    }
+    if(interp_instance_track.load(std::memory_order_relaxed)) {
+        if(f.epoch!=instance_track_epoch) {instance_track_groups.clear();instance_track_epoch=f.epoch;}
+        for(auto& e:members) {
+            std::vector<TrackCopy> cur(e.second.size());std::vector<bool> ok(cur.size());
+            for(size_t i=0;i<cur.size();++i)ok[i]=copy_world_transform(*e.second[i],cur[i].origin,cur[i].linear);
+            auto found=instance_track_groups.find(e.first);
+            const bool first=found==instance_track_groups.end();
+            static const std::vector<TrackCopy> none;
+            const auto ids=track_copy_ids(first?none:found->second.copies,first,cur,ok);
+            for(Batch* b:all[e.first])if(b->instance<ids.size())b->instance=ids[b->instance]; // copy index -> tracked id
+            TrackGroup& g=instance_track_groups[e.first];g.copies=std::move(cur);g.serial=f.serial;
+        }
+        for(auto it=instance_track_groups.begin();it!=instance_track_groups.end();)
+            if(f.serial>it->second.serial+8)it=instance_track_groups.erase(it);else ++it;
     }
     instance_batches+=moved;++instance_frames;
 }
@@ -682,6 +776,8 @@ struct FastFrame {
 };
 FastFrame fast_frames[3];
 uint64_t fast_clock=0;
+struct DescDiag {bool on=false;uint32_t lo=0,hi=0,last_kind=0,last_dom=0;uint64_t last_life=0,batches=0,b_admit=0,b_lens=0,b_camera=0,b_proj=0,slots=0,paired=0,no_old=0,d_life=0,d_asset=0,d_inst=0,d_other=0,native=0,not_ok=0,win=0,line=0,jn=0,jfar=0,tbig=0,jline=0;double jsum=0,jmax=0,tmax=0;struct Per {uint64_t v[5]={};};std::map<uint32_t,Per> per;};
+DescDiag desc_diag;
 void fast_frame_build(FastFrame& w,const Frame& f) {
     w.frame=&f;w.serial=f.serial;w.epoch=f.epoch;w.batch_count=f.batches.size();w.packet_count=f.packets.size();
     w.drawn_key=interp_drawn_key.load(std::memory_order_relaxed);w.own_pose=interp_own_pose.load(std::memory_order_relaxed);
@@ -724,6 +820,13 @@ void fast_frame_build(FastFrame& w,const Frame& f) {
     struct Entry {VertexKey key;uint32_t order;};
     std::vector<Entry> entries;const bool own_pose=w.own_pose;
     for(const auto& b:f.batches) {
+        if(desc_diag.on && b.descriptor>=desc_diag.lo && b.descriptor<=desc_diag.hi) {
+            ++desc_diag.batches;
+            if(!admitted_source(b,own_pose)) {++desc_diag.b_admit;desc_diag.last_kind=b.kind;desc_diag.last_dom=b.root_domain;desc_diag.last_life=b.lifetime;}
+            else if(std::memcmp(b.lens,ref.lens,sizeof b.lens))++desc_diag.b_lens;
+            else if(std::memcmp(b.camera,ref.camera,sizeof b.camera))++desc_diag.b_camera;
+            else if(std::memcmp(b.projection,ref.projection,sizeof b.projection))++desc_diag.b_proj;
+        }
         if(!admitted_source(b,own_pose) ||
             std::memcmp(b.lens,ref.lens,sizeof b.lens) ||
             std::memcmp(b.camera,ref.camera,sizeof b.camera) || std::memcmp(b.projection,ref.projection,sizeof b.projection))continue;
@@ -850,7 +953,69 @@ bool fast_pair_matches(const FastPair& p,const Frame& o,const Frame& n) {
     return p.valid && p.old_frame==&o && p.new_frame==&n && p.old_serial==o.serial && p.new_serial==n.serial &&
         p.old_epoch==o.epoch && p.new_epoch==n.epoch && p.old_batches==o.batches.size() && p.new_batches==n.batches.size();
 }
+// diag (PSX_X_DIAG_DESC=<lo>-<hi>, hex descriptor range; OFF unless set): pairing outcome of the vertex slots whose
+// batch descriptor is in the range, per 5 s: [diag-desc] slots paired no_old(lifetime/asset/instance/other differ)
+// native not_ok, plus at most 2 lines/s describing one unpaired slot (new key vs the old key of the same descriptor+vertex).
+void desc_diag_init() {
+    static bool done=false;if(done)return;done=true;
+    const char* v=std::getenv("PSX_X_DIAG_DESC");
+    if(v && std::sscanf(v,"%x-%x",&desc_diag.lo,&desc_diag.hi)==2)desc_diag.on=true;
+    std::fprintf(stderr,"[diag-desc] PSX_X_DIAG_DESC %s %08X-%08X (diag)%c",desc_diag.on?"ON":"OFF",desc_diag.lo,desc_diag.hi,10);
+}
+void desc_diag_slot(const FastFrame& of,const FastFrame& nf,size_t slot,bool ok,bool native,bool paired) {
+    DescDiag& d=desc_diag;const Batch& b=*nf.refs[slot].batch;
+    if(b.descriptor<d.lo || b.descriptor>d.hi)return;
+    ++d.slots;auto& pd=d.per[b.descriptor].v;++pd[0];
+    if(!ok) {++d.not_ok;return;}
+    if(native)++pd[4];else if(!paired)++pd[1];
+    if(native) {++d.native;return;}
+    if(paired) {++d.paired;return;}
+    ++d.no_old;
+    const VertexKey& key=nf.keys[slot];const VertexRef* best=nullptr;
+    for(size_t j=0;j<of.keys.size();++j)
+        if(std::get<1>(of.keys[j])==std::get<1>(key) && std::get<4>(of.keys[j])==std::get<4>(key) && std::get<5>(of.keys[j])==std::get<5>(key)) {best=&of.refs[j];break;}
+    if(!best) {++d.d_other;return;}
+    const Batch& o=*best->batch;
+    if(o.lifetime!=b.lifetime)++d.d_life;else if(o.asset!=b.asset)++d.d_asset;else if(o.instance!=b.instance)++d.d_inst;else ++d.d_other;
+    const uint64_t now=SDL_GetTicks();
+    if(now-d.line>=500) {d.line=now;
+        std::fprintf(stderr,"[diag-desc] t=%.3fs unpaired desc=%08X vtx=%u new(life=%llX asset=%08X inst=%u bone=%u dom=%u) old(life=%llX asset=%08X inst=%u bone=%u dom=%u)%c",
+            now/1000.0,b.descriptor,std::get<4>(key),(unsigned long long)b.lifetime,b.asset,b.instance,b.bone,b.root_domain,
+            (unsigned long long)o.lifetime,o.asset,o.instance,o.bone,o.root_domain,10);}
+}
+void desc_diag_jump(const Batch& b,const PsxPresentationObject& n,const PsxPresentationVertex& nv,const PsxPresentationObject& o,const PsxPresentationVertex& ov) {
+    DescDiag& d=desc_diag;if(b.descriptor<d.lo || b.descriptor>d.hi)return;
+    double wn[3],wo[3];
+    if(!psx_presentation_pose_point(&n.pose,nv.position,0,wn) || !psx_presentation_pose_point(&o.pose,ov.position,0,wo))return;
+    const double dist=std::sqrt((wn[0]-wo[0])*(wn[0]-wo[0])+(wn[1]-wo[1])*(wn[1]-wo[1])+(wn[2]-wo[2])*(wn[2]-wo[2]));
+    double dot=0;for(unsigned i=0;i<4;++i)dot+=n.pose.rotation[i]*o.pose.rotation[i];
+    const double turn=2*std::acos(std::min(1.0,std::abs(dot)))*57.29578;
+    ++d.jn;d.jsum+=dist;if(dist>d.jmax)d.jmax=dist;auto& pd=d.per[b.descriptor].v;if(dist>256) {++d.jfar;++pd[2];}if(turn>d.tmax)d.tmax=turn;if(turn>90) {++d.tbig;++pd[3];}
+    if(dist>256) {const uint64_t now=SDL_GetTicks();if(now-d.jline>=250) {d.jline=now;
+        std::fprintf(stderr,"[diag-desc] t=%.3fs jump %.0f units desc=%08X inst=%u life=%llX old_world=(%.0f,%.0f,%.0f) new_world=(%.0f,%.0f,%.0f) turn=%.1f%c",now/1000.0,dist,b.descriptor,b.instance,
+            (unsigned long long)b.lifetime,wo[0],wo[1],wo[2],wn[0],wn[1],wn[2],turn,10);}}
+}
+void desc_diag_report() {
+    DescDiag& d=desc_diag;const uint64_t now=SDL_GetTicks();if(!d.win)d.win=now;
+    if(now-d.win<5000)return;d.win=now;
+    std::fprintf(stderr,"[diag-desc] t=%.1fs slots=%llu paired=%llu no_old=%llu (lifetime %llu asset %llu instance %llu other %llu) native=%llu not_ok=%llu%c",now/1000.0,
+        (unsigned long long)d.slots,(unsigned long long)d.paired,(unsigned long long)d.no_old,(unsigned long long)d.d_life,(unsigned long long)d.d_asset,
+        (unsigned long long)d.d_inst,(unsigned long long)d.d_other,(unsigned long long)d.native,(unsigned long long)d.not_ok,10);
+    std::fprintf(stderr,"[diag-desc] t=%.1fs batches=%llu not_admitted=%llu (last kind=%u dom=%u life=%llX) lens=%llu camera=%llu projection=%llu%c",now/1000.0,
+        (unsigned long long)d.batches,(unsigned long long)d.b_admit,d.last_kind,d.last_dom,(unsigned long long)d.last_life,
+        (unsigned long long)d.b_lens,(unsigned long long)d.b_camera,(unsigned long long)d.b_proj,10);
+    std::fprintf(stderr,"[diag-desc] t=%.1fs paired vertex world step: n=%llu mean=%.1f max=%.1f >256=%llu | pose turn max=%.1f deg >90=%llu%c",now/1000.0,
+        (unsigned long long)d.jn,d.jn?d.jsum/d.jn:0.0,d.jmax,(unsigned long long)d.jfar,d.tmax,(unsigned long long)d.tbig,10);
+    {std::fprintf(stderr,"[diag-desc] t=%.1fs per desc slots/no_old/far/turn90/native:",now/1000.0);
+     for(const auto& e:d.per)std::fprintf(stderr," %08X:%llu/%llu/%llu/%llu/%llu",e.first,(unsigned long long)e.second.v[0],(unsigned long long)e.second.v[1],
+         (unsigned long long)e.second.v[2],(unsigned long long)e.second.v[3],(unsigned long long)e.second.v[4]);
+     std::fprintf(stderr,"%c",10);d.per.clear();}
+    d.jn=d.jfar=d.tbig=0;d.jsum=d.jmax=d.tmax=0;
+    d.batches=d.b_admit=d.b_lens=d.b_camera=d.b_proj=0;
+    d.slots=d.paired=d.no_old=d.d_life=d.d_asset=d.d_inst=d.d_other=d.native=d.not_ok=0;
+}
 void fast_pair_build(FastPair& p,const Frame& old_frame,const Frame& new_frame) {
+    desc_diag_init();
     p.valid=true;p.old_frame=&old_frame;p.new_frame=&new_frame;p.old_serial=old_frame.serial;p.new_serial=new_frame.serial;
     p.old_epoch=old_frame.epoch;p.new_epoch=new_frame.epoch;p.old_batches=old_frame.batches.size();p.new_batches=new_frame.batches.size();
     p.error=nullptr;p.have_linear=false;p.reproject_ok=false;p.b=nullptr;p.frame=nullptr;p.objects=0;p.identity.clear();
@@ -913,13 +1078,14 @@ void fast_pair_build(FastPair& p,const Frame& old_frame,const Frame& new_frame) 
     uint32_t next=1;size_t j=0;
     for(size_t slot=0;slot<nf.keys.size();++slot) {
         const FastObject& made=nf.objects[slot];
-        if(!made.ok)continue;
+        if(!made.ok) {if(desc_diag.on)desc_diag_slot(of,nf,slot,false,false,false);continue;}
         PsxPresentationObject object=made.object;object.identity=next;
         PsxPresentationVertex vertices[3]={made.vertex,made.vertex,made.vertex};object.vertices=vertices;
         if(!psx_presentation_scene_append(new_scene,&object))return fail("new source object ingestion failed");
         p.identity[slot]=next++;
         const VertexKey& key=nf.keys[slot];
         while(j<of.keys.size() && of.keys[j]<key)++j;
+        if(desc_diag.on)desc_diag_slot(of,nf,slot,true,(object.flags&PSX_PRESENTATION_NATIVE)!=0,j<of.keys.size() && !(key<of.keys[j]));
         if(j<of.keys.size() && !(key<of.keys[j]) && !(object.flags&PSX_PRESENTATION_NATIVE)) {
             bool ok;
             if(old_cached) {
@@ -927,11 +1093,13 @@ void fast_pair_build(FastPair& p,const Frame& old_frame,const Frame& new_frame) 
                 if(ok) {object=of.objects[j].object;vertices[0]=vertices[1]=vertices[2]=of.objects[j].vertex;}
             } else ok=source_object(of.refs[j],old_camera,old_inverse,object.identity,object,vertices);
             if(ok) {
+                if(desc_diag.on)desc_diag_jump(*nf.refs[slot].batch,made.object,made.vertex,object,vertices[0]);
                 object.identity=p.identity[slot];object.vertices=vertices;
                 if(!psx_presentation_scene_append(old_scene,&object))return fail("old source object ingestion failed");
             }
         }
     }
+    if(desc_diag.on)desc_diag_report();
     if(next==1 || !psx_presentation_scene_seal(old_scene) || !psx_presentation_scene_seal(new_scene))return fail("no qualified sealed objects");
     p.objects=next-1;p.b=b;p.frame=&nf;
     p.reproject_ok=true;p.new_camera=new_camera;std::memcpy(p.new_inverse,new_inverse,sizeof p.new_inverse);
@@ -1496,8 +1664,9 @@ void reproject_unknown(const Frame& f,const FastPair& p,GeometrySamples& result)
             (unsigned long long)reproject_fail.exchange(0),(unsigned long long)reproject_guarded.exchange(0),(unsigned long long)mp,mp?sum/1000.0/mp:0.0,
             reproject_shift_max_mpx.exchange(0)/1000.0,(unsigned long long)reproject_shift_over1.exchange(0),10);
         if(interp_instance_key.load())
-            std::fprintf(stderr,"[interp-instance] t=%.1fs frames=%llu batches_with_copy_index=%llu%c",now_ms/1000.0,
-                (unsigned long long)instance_frames.exchange(0),(unsigned long long)instance_batches.exchange(0),10);
+            std::fprintf(stderr,"[interp-instance] t=%.1fs frames=%llu batches_with_copy_index=%llu | track %s matched=%llu fresh=%llu renumbered=%llu%c",now_ms/1000.0,
+                (unsigned long long)instance_frames.exchange(0),(unsigned long long)instance_batches.exchange(0),interp_instance_track.load()?"ON":"OFF",
+                (unsigned long long)instance_track_matched.exchange(0),(unsigned long long)instance_track_fresh.exchange(0),(unsigned long long)instance_track_renumbered.exchange(0),10);
         if(interp_punch_ribbon.load())
             std::fprintf(stderr,"[interp-ribbon] t=%.1fs recorded=%llu rejected=%llu%c",now_ms/1000.0,
                 (unsigned long long)ribbon_recorded.exchange(0),(unsigned long long)ribbon_rejected.exchange(0),10);
@@ -1851,6 +2020,7 @@ int interp_flag_live(std::atomic<bool>& flag,const char* what,const char* value,
 int interp_billboard_live(const char* v,char* m,size_t c) {return interp_flag_live(interp_billboard,"billboard re-projection",v,m,c);}
 int interp_gadget_fx_live(const char* v,char* m,size_t c) {return interp_flag_live(interp_gadget_fx,"gadget effect sprite re-projection",v,m,c);}
 int interp_instance_key_live(const char* v,char* m,size_t c) {return interp_flag_live(interp_instance_key,"multi-copy model instance keys",v,m,c);}
+int interp_instance_track_live(const char* v,char* m,size_t c) {return interp_flag_live(interp_instance_track,"multi-copy instance numbers tracked across frames",v,m,c);}
 int interp_punch_ribbon_live(const char* v,char* m,size_t c) {return interp_flag_live(interp_punch_ribbon,"Magic Punch ribbon re-projection",v,m,c);}
 int interp_swing_trail_live(const char* v,char* m,size_t c) {return interp_flag_live(interp_swing_trail,"Stun Club swing trail head interpolation",v,m,c);}
 int interp_polylines_live(const char* v,char* m,size_t c) {return interp_flag_live(interp_polylines,"polylines as native segments",v,m,c);}
@@ -1872,6 +2042,9 @@ struct InterpTagsInit {
         const char* ik=std::getenv("PSX_X_INTERP_INSTANCE_KEY");interp_instance_key=ik && *ik && std::strcmp(ik,"0")!=0;
         std::fprintf(stderr,"[interp] PSX_X_INTERP_INSTANCE_KEY %s (models drawn several times per frame from one record get per-copy vertex keys; live key PSX_X_INTERP_INSTANCE_KEY=0|1)%c",interp_instance_key.load()?"ON":"OFF",10);
         psx_live_register("PSX_X_INTERP_INSTANCE_KEY",interp_instance_key_live);
+        const char* it=std::getenv("PSX_X_INTERP_INSTANCE_TRACK");interp_instance_track=it && *it && std::strcmp(it,"0")!=0;
+        std::fprintf(stderr,"[interp] PSX_X_INTERP_INSTANCE_TRACK %s (copies of a multi-copy record, e.g. the gold coins, keep their instance number across frames by world position; needs INSTANCE_KEY; live key PSX_X_INTERP_INSTANCE_TRACK=0|1)%c",interp_instance_track.load()?"ON":"OFF",10);
+        psx_live_register("PSX_X_INTERP_INSTANCE_TRACK",interp_instance_track_live);
         const char* c=std::getenv("PSX_X_INTERP_POLYLINES");interp_polylines=c && *c && std::strcmp(c,"0")!=0;
         std::fprintf(stderr,"[interp] PSX_X_INTERP_POLYLINES %s (GP0 polylines drawn as native segments instead of failing the image; live key PSX_X_INTERP_POLYLINES=0|1)%c",interp_polylines.load()?"ON":"OFF",10);
         std::fflush(stderr);
@@ -1965,6 +2138,48 @@ extern "C" double ape_presentation_reproject_selftest() {
 // (rows unit length, row1.row2 = -0.0036) must be refused by the strict pose check, accepted by camera_ortho, and
 // project world points exactly like the native matrix (view = L p + t). A strongly sheared matrix must be refused.
 // Returns the worst relative view error (or -1 when a step behaved wrongly).
+// PSX_X_INTERP_INSTANCE_TRACK: one coin record draws 3 copies; the first one is culled in the next frame, then a new
+// copy appears in front of the others. Returns 0, or the number of the failed check.
+extern "C" int ape_presentation_instance_track_selftest() {
+    const auto words=[](uint32_t out[8],double angle,int32_t x,int32_t y,int32_t z) {
+        const double c=std::cos(angle),s=std::sin(angle);
+        const int16_t m[9]={int16_t(std::lround(4096*c)),0,int16_t(std::lround(4096*s)),0,4096,0,int16_t(std::lround(-4096*s)),0,int16_t(std::lround(4096*c))};
+        for(unsigned i=0;i<5;++i)out[i]=uint16_t(m[2*i]) | (i<4 ? uint32_t(uint16_t(m[2*i+1]))<<16 : 0u);
+        out[5]=uint32_t(x);out[6]=uint32_t(y);out[7]=uint32_t(z);
+    };
+    uint64_t next_source=4;
+    // copies: (angle, x) per copy in submission order; every copy has 2 batches (same matrix), all drawn.
+    const auto frame=[&](Frame& f,uint64_t serial,const std::vector<std::pair<double,int32_t>>& copies) {
+        f.clear(serial);f.epoch=77;
+        for(const auto& c:copies)for(unsigned k=0;k<2;++k) {
+            Batch b{};b.source=next_source;next_source+=4;b.kind=Rigid;b.lifetime=(uint64_t(1)<<63)|5;b.descriptor=0x800F4D30u;
+            b.asset=0x8010F95Cu;b.bone=0;b.vertex_count=3;
+            words(b.matrix,c.first,c.second,-200,3000);words(b.camera,0,100,50,-500);words(b.lens,0,0,0,0);
+            f.batches.push_back(b);
+            Packet p{};p.source[0]=b.source;p.source[1]=b.source+1;p.source[2]=b.source+2;f.packets.push_back(p);
+        }
+    };
+    const auto ids=[](const Frame& f) {std::vector<uint32_t> v;for(size_t i=0;i<f.batches.size();i+=2)v.push_back(f.batches[i].instance);return v;};
+    const bool key_was=interp_instance_key.exchange(true),track_was=interp_instance_track.exchange(true);
+    instance_track_groups.clear();instance_track_epoch=0;
+    int fail=0;
+    auto f1=std::make_unique<Frame>(),f2=std::make_unique<Frame>(),f3=std::make_unique<Frame>(),f4=std::make_unique<Frame>();
+    frame(*f1,10,{{0,0},{0,1000},{0,2000}});assign_instances(*f1);
+    if(ids(*f1)!=std::vector<uint32_t>{0,1,2})fail=1;                         // first sighting: submission order
+    for(size_t i=0;!fail && i<f1->batches.size();i+=2)if(f1->batches[i].instance!=f1->batches[i+1].instance)fail=2;
+    frame(*f2,11,{{.1,1000},{.1,2000}});if(!fail)assign_instances(*f2);
+    if(!fail && ids(*f2)!=std::vector<uint32_t>{1,2})fail=3;                  // culled first copy: the others keep 1, 2
+    frame(*f3,12,{{.2,-3000},{.2,1000},{.2,2000}});if(!fail)assign_instances(*f3);
+    if(!fail && ids(*f3)!=std::vector<uint32_t>{0,1,2})fail=4;                // new copy: a number f2 did not use (0)
+    frame(*f4,13,{{.2+1.6,-3000},{.2+1.6,1000},{.2+1.6,2000}});if(!fail)assign_instances(*f4);
+    if(!fail && ids(*f4)!=std::vector<uint32_t>{0,1,2})fail=5;                // fast spin, same origins: order kept
+    // Without tracking the culled frame renumbers (the regression this switch fixes).
+    interp_instance_track=false;
+    frame(*f2,14,{{.1,1000},{.1,2000}});if(!fail)assign_instances(*f2);
+    if(!fail && ids(*f2)!=std::vector<uint32_t>{0,1})fail=6;
+    interp_instance_key=key_was;interp_instance_track=track_was;instance_track_groups.clear();instance_track_epoch=0;
+    return fail;
+}
 extern "C" double ape_presentation_camera_ortho_selftest() {
     const double lens[3]={1,3040.0/4096.0,1};
     const int16_t native[9]={3367,0,2364,762,2746,-1088,-2136,1781,3041};
