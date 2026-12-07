@@ -215,6 +215,47 @@ bool authored_camera(const Batch& ref,const double linear[9],const double transl
     camera.flags=PSX_PRESENTATION_CAMERA_VIEW_LINEAR;
     return true;
 }
+// PSX_X_INTERP_CAMERA_ORTHO (OFF by default; live key PSX_X_INTERP_CAMERA_ORTHO=0|1). Some in-level cameras
+// (seen in the user's 120/240 Hz sessions: up to 43 of 150 ticks per 5 s) carry a native view matrix whose rows are
+// each unit length but not quite orthogonal (row1.row2 = -0.0036 after the lens; the pose check allows 0.002), so
+// psx_presentation_pose_from_matrix refuses it ("new/old camera is not a qualified rigid transform") and the whole
+// tick is shown native: a 33 ms hold in the middle of smooth play. With the switch ON such a matrix L (with its
+// translation t) is split like the authored path does: pose = the nearest rotation R (polar decomposition of the
+// row-normalized L; refused when any element moves by more than CameraOrthoMaxDelta), camera position = -L^-1 t,
+// view_linear = L R^T. The projection L (p - c) stays exactly the native one at both ends of the pair.
+std::atomic<bool> interp_camera_ortho{false};
+std::atomic<uint64_t> camera_ortho_used{0},camera_ortho_refused{0};
+constexpr double CameraOrthoMaxDelta=.02;
+bool camera_ortho(const double raw[9],const double raw_translation[3],PsxPresentationCamera& camera) {
+    double r[9];
+    for(unsigned row=0;row<3;++row) {
+        const double length=std::hypot(std::hypot(raw[row*3],raw[row*3+1]),raw[row*3+2]);
+        if(!std::isfinite(length) || length<1e-9)return false;
+        for(unsigned col=0;col<3;++col)r[row*3+col]=raw[row*3+col]/length;
+    }
+    double q[9];std::memcpy(q,r,sizeof q);
+    for(unsigned it=0;it<12;++it) {
+        double inv[9];if(!inverse_linear(q,inv))return false;
+        for(unsigned row=0;row<3;++row)for(unsigned col=0;col<3;++col)q[row*3+col]=.5*(q[row*3+col]+inv[col*3+row]);
+    }
+    for(unsigned i=0;i<9;++i)if(!std::isfinite(q[i]) || std::abs(q[i]-r[i])>CameraOrthoMaxDelta)return false;
+    PsxPresentationPose world_to_view{};const double zero[3]={0,0,0};
+    if(!psx_presentation_pose_from_matrix(&world_to_view,q,zero,1))return false;
+    double inverse[9];if(!inverse_linear(raw,inverse))return false;
+    camera={};
+    camera.pose.rotation[0]=world_to_view.rotation[0];
+    for(unsigned i=1;i<4;++i)camera.pose.rotation[i]=-world_to_view.rotation[i];
+    for(unsigned i=0;i<3;++i) {
+        camera.pose.scale[i]=1;camera.pose.position[i]=0;
+        for(unsigned k=0;k<3;++k)camera.pose.position[i]-=inverse[i*3+k]*raw_translation[k];
+    }
+    for(unsigned row=0;row<3;++row)for(unsigned col=0;col<3;++col) {
+        camera.view_linear[row*3+col]=0;
+        for(unsigned k=0;k<3;++k)camera.view_linear[row*3+col]+=raw[row*3+k]*q[col*3+k];
+    }
+    camera.flags=PSX_PRESENTATION_CAMERA_VIEW_LINEAR;
+    return true;
+}
 bool frame_camera(const Batch& ref,PsxPresentationCamera& camera,bool force_generic=false) {
     PsxPresentationPose world_to_view{};
     double lens[3],linear[9],translation[3];
@@ -237,6 +278,7 @@ bool frame_camera(const Batch& ref,PsxPresentationCamera& camera,bool force_gene
         }
     }
     if(!authored) {
+        double raw[9],raw_translation[3];std::memcpy(raw,linear,sizeof raw);std::memcpy(raw_translation,translation,sizeof raw_translation);
         // View rows are independently normalized camera basis axes. Removing
         // their bounded Q12 length error must precede rigid TRS conversion;
         // treating that row error as object-style column scale creates shear.
@@ -248,13 +290,18 @@ bool frame_camera(const Batch& ref,PsxPresentationCamera& camera,bool force_gene
             for(unsigned col=0;col<3;++col)linear[row*3+col]/=length;
             translation[row]/=length;
         }
-        if(!psx_presentation_pose_from_matrix(&world_to_view,linear,translation,1)) {++camera_outcomes[5];return false;}
-        const double origin[3]={0,0,0};
-        if(!psx_presentation_pose_point(&world_to_view,origin,1,camera.pose.position)) {++camera_outcomes[5];return false;}
-        ++camera_outcomes[3];
-        camera.pose.rotation[0]=world_to_view.rotation[0];
-        for(unsigned i=1;i<4;++i)camera.pose.rotation[i]=-world_to_view.rotation[i];
-        for(unsigned i=0;i<3;++i)camera.pose.scale[i]=1;
+        if(!psx_presentation_pose_from_matrix(&world_to_view,linear,translation,1)) {
+            if(!interp_camera_ortho.load(std::memory_order_relaxed)) {++camera_outcomes[5];return false;}
+            if(!camera_ortho(raw,raw_translation,camera)) {++camera_ortho_refused;++camera_outcomes[5];return false;}
+            ++camera_ortho_used;++camera_outcomes[3];
+        } else {
+            const double origin[3]={0,0,0};
+            if(!psx_presentation_pose_point(&world_to_view,origin,1,camera.pose.position)) {++camera_outcomes[5];return false;}
+            ++camera_outcomes[3];
+            camera.pose.rotation[0]=world_to_view.rotation[0];
+            for(unsigned i=1;i<4;++i)camera.pose.rotation[i]=-world_to_view.rotation[i];
+            for(unsigned i=0;i<3;++i)camera.pose.scale[i]=1;
+        }
     }
     camera.focal_x=ref.presentation[0].focal_x*lens[0];
     camera.focal_y=ref.presentation[0].focal_y*lens[1];
@@ -1299,6 +1346,9 @@ void reproject_unknown(const Frame& f,const FastPair& p,GeometrySamples& result)
                 (unsigned long long)trail_heads.exchange(0),(unsigned long long)trail_head_moved.exchange(0),(unsigned long long)trail_no_old_head.exchange(0),
                 (unsigned long long)sn,sn?ss/1000.0/sn:0.0,trail_shift_max_mpx.exchange(0)/1000.0,10);
         }
+        if(interp_camera_ortho.load())
+            std::fprintf(stderr,"[interp-camera] t=%.1fs ortho used=%llu refused=%llu (cumulative)%c",now_ms/1000.0,
+                (unsigned long long)camera_ortho_used.load(),(unsigned long long)camera_ortho_refused.load(),10);
         if(interp_gadget_fx.load())
             std::fprintf(stderr,"[interp-tags] t=%.1fs gadget-fx recorded=%llu rejected=%llu%c",now_ms/1000.0,
                 (unsigned long long)gfx_recorded.exchange(0),(unsigned long long)gfx_rejected.exchange(0),10);
@@ -1505,6 +1555,47 @@ extern "C" double ape_presentation_reproject_selftest() {
     }
     return worst;
 }
+// Test accessor: PSX_X_INTERP_CAMERA_ORTHO. The sheared camera matrix logged in the user's session
+// (rows unit length, row1.row2 = -0.0036) must be refused by the strict pose check, accepted by camera_ortho, and
+// project world points exactly like the native matrix (view = L p + t). A strongly sheared matrix must be refused.
+// Returns the worst relative view error (or -1 when a step behaved wrongly).
+extern "C" double ape_presentation_camera_ortho_selftest() {
+    const double lens[3]={1,3040.0/4096.0,1};
+    const int16_t native[9]={3367,0,2364,762,2746,-1088,-2136,1781,3041};
+    double l[9],t[3]={-1200.5,800.25,5400};
+    for(unsigned i=0;i<9;++i)l[i]=native[i]/4096.0/lens[i/3];
+    double n[9];
+    for(unsigned row=0;row<3;++row){const double len=std::hypot(std::hypot(l[row*3],l[row*3+1]),l[row*3+2]);for(unsigned c=0;c<3;++c)n[row*3+c]=l[row*3+c]/len;}
+    PsxPresentationPose strict{};const double zero[3]={0,0,0};
+    if(psx_presentation_pose_from_matrix(&strict,n,zero,1))return -1; // the strict check must refuse it
+    PsxPresentationCamera c{};
+    if(!camera_ortho(l,t,c))return -1;
+    double inverse[9];if(!inverse_linear(c.view_linear,inverse))return -1;
+    double worst=0;
+    const double points[3][3]={{0,0,0},{1500,-300,-2000},{-4000,250,7000}};
+    for(const auto& p:points) {
+        double expect[3],rel[3],view[3],got[3];
+        for(unsigned r=0;r<3;++r){expect[r]=t[r];for(unsigned k=0;k<3;++k)expect[r]+=l[r*3+k]*p[k];}
+        for(unsigned k=0;k<3;++k)rel[k]=p[k]-c.pose.position[k];
+        PsxPresentationPose rot=c.pose;for(double& v:rot.position)v=0;
+        if(!psx_presentation_pose_point(&rot,rel,1,view))return -1;
+        for(unsigned r=0;r<3;++r){got[r]=0;for(unsigned k=0;k<3;++k)got[r]+=c.view_linear[r*3+k]*view[k];}
+        double scale=0;for(unsigned r=0;r<3;++r)scale=std::max(scale,std::abs(expect[r]));
+        for(unsigned r=0;r<3;++r)worst=std::max(worst,std::abs(got[r]-expect[r])/std::max(1.0,scale));
+    }
+    double sheared[9];std::memcpy(sheared,l,sizeof sheared);sheared[3]+=.2;
+    PsxPresentationCamera d{};if(camera_ortho(sheared,t,d))return -1; // 0.2 shear is not a camera
+    return worst;
+}
+namespace {
+int interp_camera_ortho_live(const char* v,char* m,size_t c) {return interp_flag_live(interp_camera_ortho,"orthonormalized pose for slightly sheared native cameras",v,m,c);}
+struct CameraOrthoInit {CameraOrthoInit() {
+    const char* e=std::getenv("PSX_X_INTERP_CAMERA_ORTHO");interp_camera_ortho=e && *e && std::strcmp(e,"0")!=0;
+    std::fprintf(stderr,"[interp] PSX_X_INTERP_CAMERA_ORTHO %s (slightly sheared native cameras use their nearest rotation + exact view_linear instead of a native tick; live key PSX_X_INTERP_CAMERA_ORTHO=0|1)%c",interp_camera_ortho.load()?"ON":"OFF",10);
+    std::fflush(stderr);
+    psx_live_register("PSX_X_INTERP_CAMERA_ORTHO",interp_camera_ortho_live);
+}} camera_ortho_init;
+} // namespace (reopened below)
 namespace {
 } // namespace (reopened below)
 // Test/diagnostic accessor (cumulative since boot): VERIFY compares, mismatches, pair builds, alpha reuses.
