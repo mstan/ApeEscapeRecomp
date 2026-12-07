@@ -66,8 +66,14 @@ std::string report(const char* args="") {
     assert(ok);return out;
 }
 }
-extern "C" int psx_mod_register_activation_plugin(const char*,PSXModActivationCallback fn) {activation=fn;return 1;}
-extern "C" int psx_mod_register_session_reset_plugin(const char*,PSXModActivationCallback fn) {session_reset=fn;return 1;}
+extern "C" int psx_mod_register_activation_plugin(const char* id,PSXModActivationCallback fn) {
+    if(!std::strcmp(id,"ape.presentation.capture"))activation=fn;return 1;}
+// Only the presenter's own reset is under test; ape.presentation.unlocked-defaults (launcher feature ->
+// env defaults) is covered by ape_unlocked_defaults_test.
+extern "C" int psx_mod_register_session_reset_plugin(const char* id,PSXModActivationCallback fn) {
+    if(!std::strcmp(id,"ape.presentation.capture"))session_reset=fn;return 1;}
+extern "C" int psx_mod_feature_active(const char*,const char*) {return 0;}
+extern "C" int psx_mod_option_value(const char*,const char*,const char*,char* out,uint32_t n) {if(out && n)out[0]=0;return 0;}
 extern "C" int psx_mod_register_savestate_plugin(const char*,PSXModActivationCallback fn) {restore=fn;return 1;}
 extern "C" int pgxp_set_source_tracking(int) {return 1;}
 extern "C" int pgxp_tag_gte_source(uint32_t index,uint32_t,uint64_t token) {assert(index<3);gte_source[index]=token;return 1;}
@@ -91,6 +97,10 @@ extern "C" int psx_live_register(const char* key,psx_live_handler handler) {
     if(!std::strcmp(key,"PSX_X_INTERP_PHASES"))interp_phases_handler=handler;
     scene_handlers[key]=handler;
     return 0;
+}
+extern "C" int psx_live_apply(const char* key,const char* value,char* msg,size_t cap) {
+    auto it=scene_handlers.find(key);if(it==scene_handlers.end())return -2;
+    char scratch[160];return it->second(value,msg?msg:scratch,msg?cap:sizeof scratch)==0 ? 0 : -1;
 }
 extern "C" int ape_presentation_phase_interpolated(uint32_t phase);
 extern "C" int ape_presentation_scene_selftest();

@@ -2,7 +2,7 @@ format_version = 11
 id = "ape.enhancement.geometry-interpolation"
 version = "1.0.0"
 name = "Geometry Interpolation"
-author = "mstan"
+author = "mstan; Unlocked Frames additions"
 description = "Smoother motion built from the game's own camera, model and terrain geometry. Gameplay keeps its original timing."
 resolver = "declarative"
 save_compatibility = "shared"
@@ -14,11 +14,39 @@ disc_sha256 = "1ae17e78ebb8c782c7c1785b0a0bd7b0ee28235b8a0c83c8df887129899a852a"
 [[feature]]
 id = "geometry-interpolation"
 name = "Smooth frame rate (geometry interpolation)"
-description = "Shows smooth in-between frames at 60 FPS on OpenGL or Vulkan. Gameplay keeps its original timing. Scenes that can't be smoothed play as normal."
+description = "Shows smooth in-between frames up to your display's refresh rate on Vulkan (OpenGL stays at 60 FPS). Gameplay keeps its original timing. Scenes that can't be smoothed play as normal. Changes apply on the next start."
 group = "Display"
 default_enabled = false
+
+[[option]]
+feature = "geometry-interpolation"
+id = "frame_rate"
+label = "Frame rate"
+description = "Vulkan only; OpenGL always shows 60 FPS. Half refresh rate suits a 120 Hz or faster screen that can't hold full rate. Applies on the next start."
+group = "Display"
+type = "choice"
+default = "display"
+
+[[option.choice]]
+value = "display"
+label = "Display refresh rate"
+
+[[option.choice]]
+value = "half"
+label = "Half refresh rate"
+
+[[option.choice]]
+value = "60"
+label = "60 FPS"
 
 [[plugin]]
 feature = "geometry-interpolation"
 id = "ape.presentation.capture"
+netplay = "host_only"
+
+# Unlocked Frames defaults: with the feature ON, the smoothness switches default ON and
+# frame_rate picks the Vulkan present rate (src/mods/ape_unlocked_defaults.h).
+[[plugin]]
+feature = "geometry-interpolation"
+id = "ape.presentation.unlocked-defaults"
 netplay = "host_only"
