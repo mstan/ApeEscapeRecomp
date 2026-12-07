@@ -76,6 +76,9 @@ extern "C" int pgxp_tag_word_source(uint32_t address,uint32_t expected,uint64_t 
     assert(psx_mod_read_word(address)==expected);sources[address]=token;return 1;
 }
 extern "C" void pgxp_invalidate_all() {sources.clear();}
+// PSX_X_INTERP_WATER_BIND reads the store ring / shadow; the stub has none (the switch stays OFF here).
+extern "C" uint64_t pgxp_store_ring(const PGXPStoreRecord** ring,uint32_t* cap) {if(ring)*ring=nullptr;if(cap)*cap=0;return 0;}
+extern "C" int pgxp_debug_shadow(int,uint32_t,int*,uint32_t*,uint32_t*,int32_t*,int32_t*,uint16_t*) {return 0;}
 // Runtime services the plugin calls for log-only timing/diagnostics (not under test).
 extern "C" uint64_t SDL_GetTicks(void) {return 0;}
 extern "C" void psx_diag_frame_add_interp_ns(uint64_t) {}
@@ -233,7 +236,7 @@ int main() {
     // PSX_X_INTERP_REPROJECT: native corner -> world -> camera round trip is exact (with and without view_linear).
     {const double e=ape_presentation_reproject_selftest();assert(e>=0 && e<1e-6);}
     geometry_control_contract();
-    assert(hooks().size()==37 && hooks().at(0x80016B44).word==0xE88C0000);
+    assert(hooks().size()==41 && hooks().at(0x80016B44).word==0xE88C0000);
     assert(report().find("\"active\":0")!=std::string::npos);
     activation();
     assert(report("gpu live").find("\"live\":true")!=std::string::npos);
