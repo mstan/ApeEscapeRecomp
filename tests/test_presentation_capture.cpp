@@ -236,7 +236,7 @@ int main() {
     // PSX_X_INTERP_REPROJECT: native corner -> world -> camera round trip is exact (with and without view_linear).
     {const double e=ape_presentation_reproject_selftest();assert(e>=0 && e<1e-6);}
     geometry_control_contract();
-    assert(hooks().size()==43 && hooks().at(0x80016B44).word==0xE88C0000);
+    assert(hooks().size()==44 && hooks().at(0x80016B44).word==0xE88C0000);
     assert(report().find("\"active\":0")!=std::string::npos);
     activation();
     assert(report("gpu live").find("\"live\":true")!=std::string::npos);
