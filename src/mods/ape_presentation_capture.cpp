@@ -61,6 +61,7 @@ struct Batch {
     uint32_t input[6], kind, source_vertex[3], vertex_count;
     uint64_t parents[2]; /* Subdivision: original edge sources, depth guard 164 */
     uint32_t edge_style; /* original raster-edge bias: 0 none, 1 forward, 2 reverse */
+    uint32_t instance=0; /* PSX_X_INTERP_INSTANCE_KEY: nth drawn copy of this (lifetime, model, bone) in the frame */
 };
 struct Packet {
     uint32_t address, first, words;
@@ -717,6 +718,7 @@ void capture_ui(Frame& frame) {
 }
 void bind_probe(const Frame& f); // ape_presentation_sample.inc (diag)
 void append_overlay_packets(Frame& frame); // ape_presentation_sample.inc (PSX_X_INTERP_OVERLAY_PRIMS)
+void assign_instances(Frame& f); // ape_presentation_sample.inc (PSX_X_INTERP_INSTANCE_KEY)
 void finish(CPUState* cpu, uint32_t) {
     if (!open) return;
     observed_cpu=cpu;
@@ -737,6 +739,7 @@ void finish(CPUState* cpu, uint32_t) {
     water_entries_prev.swap(water_entries);water_entries.clear();
     if(gpu_capture)capture_ui(*writing);
     append_overlay_packets(*writing);
+    assign_instances(*writing);
     {
         // Submission rate per ~5 s window (each one queues a full-VRAM snapshot).
         static uint64_t win=0,subs=0,drops_at=0;const uint64_t now=SDL_GetTicks();
@@ -1804,6 +1807,8 @@ static const PSXModNativeInstructionAdapter CaptureAdapters[] = {
     // gadgets s4 (ape_presentation_sample.inc; inert unless PSX_X_INTERP_GADGET_FX).
     {0x8006DFC4u,0x26520028u,hoop_sparkle_emitted},
     {0x8004B454u,0x012B1824u,sling_reticle_emitted},
+    {0x8001FB10u,0x24A50028u,trail_quad_emitted}, // gadgets r2, inert unless PSX_X_INTERP_SWING_TRAIL
+    {0x8006F960u,0x24E70028u,punch_ribbon_emitted}, // gadgets r2, inert unless PSX_X_INTERP_PUNCH_RIBBON
 
 };
 extern "C" int psx_game_text_native_ok(uint32_t);
