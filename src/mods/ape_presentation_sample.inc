@@ -1171,6 +1171,25 @@ void trail_head_mix(const double o[2][3],const double n[2][3],double a,double ou
     dn=std::sqrt(dn);if(!(dn>1e-9)){for(unsigned k=0;k<3;++k)out[1][k]=o[1][k]*(1-a)+n[1][k]*a;return;}
     for(unsigned k=0;k<3;++k)out[1][k]=out[0][k]+dir[k]/dn*len;
 }
+// PSX_X_INTERP_PUNCH_RIBBON (OFF by default; live key PSX_X_INTERP_PUNCH_RIBBON=0|1). The Magic Punch trail is a
+// ribbon (0x8006F3D0): up to 16 world history points are projected every frame (RTPS; SZ3>>2 kept at scratch
+// 0x1F80000C+4i), widened on screen by K/depth, and drawn as textured semi-transparent quads (corners 0/2 from point
+// i, 1/3 from point i+1) by the loop at 0x8006F8AC. The quads carry no source and no PGXP depth, so in interpolated
+// images they stayed at the newer frame's native screen position while the camera and Spike were interpolated.
+// Hook 0x8006F960 (quad complete; a3 = packet+0x24, s2 = i, t3 = &depth[i], s7 = &edge[i]) records the corner
+// depths so the quads are re-projected through the camera change (the billboard path). The ribbon's own history
+// still advances once per tick (no new points are invented).
+std::atomic<bool> interp_punch_ribbon{false};
+std::atomic<uint64_t> ribbon_recorded{0},ribbon_rejected{0};
+void punch_ribbon_emitted(CPUState* cpu,uint32_t) {
+    if(!open || !writing || !interp_punch_ribbon.load(std::memory_order_relaxed))return;
+    const uint32_t packet=cpu->gpr[7]-0x24u,dp=cpu->gpr[11],edge=cpu->gpr[23];
+    if(!ram(packet,40,4) || (dp>>12)!=0x1F800u || (edge>>12)!=0x1F800u || psx_mod_read_word(edge)!=psx_mod_read_word(packet+8)){++ribbon_rejected;return;}
+    const double d0=double(int32_t(psx_mod_read_word(dp)))*4,d1=double(int32_t(psx_mod_read_word(dp+4)))*4;
+    if(!(d0>0 && d1>0 && d0<65536 && d1<65536)){++ribbon_rejected;return;}
+    const double depth[4]={d0,d1,d0,d1};
+    billboard_record(packet,depth);++ribbon_recorded;
+}
 // Per-corner depths of a recorded packet of frame `f`; false when none.
 bool billboard_depth(const Frame& f,const Packet& packet,double depth[4]) {
     // The list drawn at a frame's DrawOTag was mostly built during the previous frame (double-buffered OT):
@@ -1208,7 +1227,7 @@ void reproject_unknown(const Frame& f,const FastPair& p,GeometrySamples& result)
         if(interp_swing_trail.load(std::memory_order_relaxed) && n==4 && shaded && !texture && trail_lookup(f,packet,trail)) {
             is_trail=true;billboard=true;for(unsigned j=0;j<4;++j)billboard_z[j]=trail.depth[j];++trail_used;
         } else
-        if((interp_billboard.load(std::memory_order_relaxed) || interp_gadget_fx.load(std::memory_order_relaxed)) && n==4 && texture && !shaded) {
+        if((interp_billboard.load(std::memory_order_relaxed) || interp_gadget_fx.load(std::memory_order_relaxed) || interp_punch_ribbon.load(std::memory_order_relaxed)) && n==4 && texture && !shaded) {
             billboard=billboard_depth(f,packet,billboard_z);
             if(billboard)++bb_used;else if(!all_depth)++bb_missing;
         }
@@ -1270,6 +1289,9 @@ void reproject_unknown(const Frame& f,const FastPair& p,GeometrySamples& result)
         if(interp_instance_key.load())
             std::fprintf(stderr,"[interp-instance] t=%.1fs frames=%llu batches_with_copy_index=%llu%c",now_ms/1000.0,
                 (unsigned long long)instance_frames.exchange(0),(unsigned long long)instance_batches.exchange(0),10);
+        if(interp_punch_ribbon.load())
+            std::fprintf(stderr,"[interp-ribbon] t=%.1fs recorded=%llu rejected=%llu%c",now_ms/1000.0,
+                (unsigned long long)ribbon_recorded.exchange(0),(unsigned long long)ribbon_rejected.exchange(0),10);
         if(interp_swing_trail.load()) {
             const uint64_t sn=trail_shift_n.exchange(0),ss=trail_shift_sum_mpx.exchange(0);
             std::fprintf(stderr,"[interp-trail] t=%.1fs recorded=%llu rejected=%llu used=%llu heads=%llu moved=%llu no_old_head=%llu | mid-frame head shift px: n=%llu mean=%.2f max=%.2f%c",now_ms/1000.0,
@@ -1329,7 +1351,7 @@ bool geometry_samples(const Frame& old_frame,const Frame& new_frame,double alpha
             }
     }
     result=*fast; // shares the pair's vertex table (valid until the next sample of any pair)
-    if(ok && (interp_reproject.load(std::memory_order_relaxed) || interp_billboard.load(std::memory_order_relaxed) || interp_gadget_fx.load(std::memory_order_relaxed) || interp_swing_trail.load(std::memory_order_relaxed)))reproject_unknown(new_frame,fast_pair,result);
+    if(ok && (interp_reproject.load(std::memory_order_relaxed) || interp_billboard.load(std::memory_order_relaxed) || interp_gadget_fx.load(std::memory_order_relaxed) || interp_swing_trail.load(std::memory_order_relaxed) || interp_punch_ribbon.load(std::memory_order_relaxed)))reproject_unknown(new_frame,fast_pair,result);
     gadget_diag(old_frame,new_frame,result,ok);
     return ok;
 }
@@ -1373,6 +1395,7 @@ int interp_flag_live(std::atomic<bool>& flag,const char* what,const char* value,
 int interp_billboard_live(const char* v,char* m,size_t c) {return interp_flag_live(interp_billboard,"billboard re-projection",v,m,c);}
 int interp_gadget_fx_live(const char* v,char* m,size_t c) {return interp_flag_live(interp_gadget_fx,"gadget effect sprite re-projection",v,m,c);}
 int interp_instance_key_live(const char* v,char* m,size_t c) {return interp_flag_live(interp_instance_key,"multi-copy model instance keys",v,m,c);}
+int interp_punch_ribbon_live(const char* v,char* m,size_t c) {return interp_flag_live(interp_punch_ribbon,"Magic Punch ribbon re-projection",v,m,c);}
 int interp_swing_trail_live(const char* v,char* m,size_t c) {return interp_flag_live(interp_swing_trail,"Stun Club swing trail head interpolation",v,m,c);}
 int interp_polylines_live(const char* v,char* m,size_t c) {return interp_flag_live(interp_polylines,"polylines as native segments",v,m,c);}
 struct InterpTagsInit {
@@ -1387,6 +1410,9 @@ struct InterpTagsInit {
         const char* st=std::getenv("PSX_X_INTERP_SWING_TRAIL");interp_swing_trail=st && *st && std::strcmp(st,"0")!=0;
         std::fprintf(stderr,"[interp] PSX_X_INTERP_SWING_TRAIL %s (Stun Club swing trail re-projected, its head follows the interpolated blade; live key PSX_X_INTERP_SWING_TRAIL=0|1)%c",interp_swing_trail.load()?"ON":"OFF",10);
         psx_live_register("PSX_X_INTERP_SWING_TRAIL",interp_swing_trail_live);
+        const char* pr=std::getenv("PSX_X_INTERP_PUNCH_RIBBON");interp_punch_ribbon=pr && *pr && std::strcmp(pr,"0")!=0;
+        std::fprintf(stderr,"[interp] PSX_X_INTERP_PUNCH_RIBBON %s (Magic Punch ribbon quads re-projected at their point depths; live key PSX_X_INTERP_PUNCH_RIBBON=0|1)%c",interp_punch_ribbon.load()?"ON":"OFF",10);
+        psx_live_register("PSX_X_INTERP_PUNCH_RIBBON",interp_punch_ribbon_live);
         const char* ik=std::getenv("PSX_X_INTERP_INSTANCE_KEY");interp_instance_key=ik && *ik && std::strcmp(ik,"0")!=0;
         std::fprintf(stderr,"[interp] PSX_X_INTERP_INSTANCE_KEY %s (models drawn several times per frame from one record get per-copy vertex keys; live key PSX_X_INTERP_INSTANCE_KEY=0|1)%c",interp_instance_key.load()?"ON":"OFF",10);
         psx_live_register("PSX_X_INTERP_INSTANCE_KEY",interp_instance_key_live);

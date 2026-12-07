@@ -80,6 +80,8 @@ mod_instruction_sites = [
     "0x8004B454",
     # gadgets s4 r2 (PSX_X_INTERP_SWING_TRAIL): Stun Club swing trail quad complete (0x8001F954 draw loop).
     "0x8001FB10",
+    # gadgets s4 r2 (PSX_X_INTERP_PUNCH_RIBBON): Magic Punch ribbon quad complete (0x8006F8AC draw loop).
+    "0x8006F960",
 ]
 
 [runtime]
