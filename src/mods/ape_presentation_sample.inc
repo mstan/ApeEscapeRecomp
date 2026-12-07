@@ -1552,6 +1552,7 @@ uint64_t interp_fast_total[3]{}; // compares, builds, reuses since boot (the win
 extern "C" int psx_live_register(const char* key,int (*handler)(const char* value,char* msg,size_t msg_cap));
 std::atomic<bool> interp_shot_hold{false};
 std::atomic<uint32_t> interp_shot_recover{0};
+std::atomic<uint64_t> sprite_guarded{0}; // PSX_X_INTERP_SPRITE_GUARD refusals (below)
 struct ShotState {
     uint64_t epoch=0,last_serial=0;uint32_t last_phase=~0u;
     bool held=false,last_shown=false,have=false,last_cut=false;uint32_t ok_run=0;
@@ -1591,18 +1592,96 @@ void shot_report() {
     win_ms=now_ms;bool any=false;
     for(unsigned ph=0;ph<64;++ph) {
         ShotStats& ss=shot_stats[ph];if(!ss.pairs)continue;
-        if(!any)std::fprintf(stderr,"[interp-shot] t=%.1fs hold=%s",now_ms/1000.0,interp_shot_hold.load()?"ON":"OFF");
+        if(!any)std::fprintf(stderr,"[interp-shot] t=%.1fs hold=%s sprite_guarded=%llu",now_ms/1000.0,interp_shot_hold.load()?"ON":"OFF",(unsigned long long)sprite_guarded.exchange(0));
         any=true;
         std::fprintf(stderr," | ph%u pairs=%u ok=%u shown=%u held=%u gaps=%u cuts=%u flips=%u",ph,ss.pairs,ss.raw_ok,ss.shown,ss.held,ss.gaps,ss.cuts,ss.flips);
         ss=ShotStats{};
     }
     if(any) {std::fputc('\n',stderr);std::fflush(stderr);}
 }
+// Fraction of the frame's draw area that its own display list paints (coarse 24x15 grid of cell centres; polygons,
+// rectangles, fills and in-list VRAM writes count). A frame that paints much less than its area relies on pixels
+// left in the buffer from earlier frames or written outside the list (title screen sky every other frame, pause
+// menu and doorway iris over the frozen image): the interpolated image (cleared, list redrawn) lacks them.
+double frame_list_coverage(const Frame& f) {
+    const GpuDrawArea& a0=f.environment.area;
+    const int L=int(a0.left),T=int(a0.top),W=int(a0.right)-L+1,H=int(a0.bottom)-T+1;
+    if(W<=0 || H<=0)return 1.0;
+    constexpr int GX=24,GY=15;bool cell[GY][GX]{};
+    int ox=a0.offset_x,oy=a0.offset_y;
+    const auto cx=[&](int i){return L+(2*i+1)*W/(2*GX);};const auto cy=[&](int j){return T+(2*j+1)*H/(2*GY);};
+    const auto mark_rect=[&](int x0,int y0,int x1,int y1) { // absolute, inclusive-exclusive
+        for(int j=0;j<GY;++j){const int y=cy(j);if(y<y0||y>=y1)continue;for(int i=0;i<GX;++i){const int x=cx(i);if(x>=x0&&x<x1)cell[j][i]=true;}}};
+    const auto mark_tri=[&](const int* x,const int* y) {
+        const double area=double(x[1]-x[0])*(y[2]-y[0])-double(x[2]-x[0])*(y[1]-y[0]);
+        if(area==0)return;
+        const int minx=std::min({x[0],x[1],x[2]}),maxx=std::max({x[0],x[1],x[2]}),miny=std::min({y[0],y[1],y[2]}),maxy=std::max({y[0],y[1],y[2]});
+        for(int j=0;j<GY;++j){const int py=cy(j);if(py<miny||py>maxy)continue;
+            for(int i=0;i<GX;++i){const int px=cx(i);if(px<minx||px>maxx||cell[j][i])continue;
+                double e[3];for(int k=0;k<3;++k){const int k1=(k+1)%3;e[k]=double(x[k1]-x[k])*(py-y[k])-double(y[k1]-y[k])*(px-x[k]);}
+                if((e[0]>=0&&e[1]>=0&&e[2]>=0)||(e[0]<=0&&e[1]<=0&&e[2]<=0))cell[j][i]=true;}}};
+    for(const Packet& p:f.packets) {
+        const uint32_t* w=f.commands.data()+p.first;const unsigned op=w[0]>>24;
+        if(op==0xE5){ox=(int(w[0]&2047)^1024)-1024;oy=(int((w[0]>>11)&2047)^1024)-1024;continue;}
+        if(op==0x02 && p.words>=3){const int x=int(w[1]&0x3F0),y=int((w[1]>>16)&0x1FF),ww=int(((w[2]&0x3FF)+15)&~15),hh=int((w[2]>>16)&0x1FF);
+            mark_rect(x,y,x+ww,y+hh);continue;}
+        if((op==0x80 || op==0xA0) && p.words>=3){const unsigned d=op==0x80?2:1,s=op==0x80?3:2;if(p.words<=s)continue;
+            const int x=int(w[d]&1023),y=int((w[d]>>16)&511),ww=int(w[s]&0xFFFF),hh=int(w[s]>>16);mark_rect(x,y,x+ww,y+hh);continue;}
+        if((op&0xE0u)==0x20u){const unsigned n=(op&8)?4:3,stride=1+((op&4)?1u:0u)+((op&16)?1u:0u);
+            if(p.words<1+(n-1)*stride+1)continue;
+            int x[4],y[4];for(unsigned i=0;i<n;++i){const uint32_t xy=w[1+i*stride];x[i]=((int(xy&2047)^1024)-1024)+ox;y[i]=((int((xy>>16)&2047)^1024)-1024)+oy;}
+            mark_tri(x,y);if(n==4){const int x2[3]={x[1],x[2],x[3]},y2[3]={y[1],y[2],y[3]};mark_tri(x2,y2);}continue;}
+        if((op&0xE0u)==0x60u){const bool tex=(op&4)!=0;const unsigned size=(op>>3)&3;const unsigned fixed[4]={0,1,8,16};
+            if(p.words<2)continue;const uint32_t wh=size?0:(p.words>(tex?3u:2u)?w[tex?3:2]:0);
+            const int ww=size?int(fixed[size]):int(tex?(wh&1023):std::min(wh&65535u,1023u)),hh=size?int(fixed[size]):int(tex?((wh>>16)&511):std::min(wh>>16,511u));
+            const int x=((int(w[1]&2047)^1024)-1024)+ox,y=((int((w[1]>>16)&2047)^1024)-1024)+oy;mark_rect(x,y,x+ww,y+hh);continue;}
+    }
+    int n=0;for(auto& r:cell)for(bool c:r)n+=c;
+    return double(n)/double(GX*GY);
+}
+// diag: textured primitives of f whose texture page overlaps the given VRAM rectangle (a frame buffer).
+unsigned frame_fb_textures(const Frame& f,const GpuDrawArea& fb) {
+    unsigned n=0;uint32_t mode=f.environment.mode;
+    for(const Packet& p:f.packets) {
+        const uint32_t* w=f.commands.data()+p.first;const unsigned op=w[0]>>24;
+        if(op==0xE1){mode=w[0];continue;}
+        unsigned page=~0u;
+        if((op&0xE0u)==0x20u && (op&4)){const unsigned stride=1+1u+((op&16)?1u:0u);if(p.words>2+stride)page=w[2+stride]>>16;}
+        else if((op&0xE0u)==0x60u && (op&4))page=mode&511;
+        if(page==~0u)continue;
+        const int px=int(page&15)*64,py=int((page>>4)&1)*256;
+        if(px<int(fb.right)+1 && px+256>int(fb.left) && py<int(fb.bottom)+1 && py+256>int(fb.top))++n;
+    }
+    return n;
+}
+// PSX_X_INTERP_SPRITE_GUARD (helper cutscene2; OFF by default; live key): outside play, a pair whose newer frame
+// draws a large textured sprite (GP0 0x64-0x67, >= 256x64) that starts above its draw area is refused. Measured on
+// the title screen (LOAD GAME / NEW GAME): the sky strip is such a sprite (384x128 at y=-115, 13 rows visible);
+// the interpolated image showed it only for the frames drawn into the lower buffer (area 0,256) and black for the
+// upper one (area 0,0), so the sky flashed black/blue at 15 Hz (dump t_crop: top rows mean 0 vs 157 by crop_y).
+// Root cause in the geometry path not found; with SHOT_HOLD the whole title screen then stays native (clean).
+std::atomic<bool> interp_sprite_guard{false};
+bool frame_offtop_sprite(const Frame& f) {
+    GpuDrawArea area=f.environment.area;int oy=area.offset_y;
+    for(const Packet& p:f.packets) {
+        const uint32_t* w=f.commands.data()+p.first;const unsigned op=w[0]>>24;
+        if(op==0xE3){area.top=(w[0]>>10)&511;continue;}
+        if(op==0xE5){oy=(int((w[0]>>11)&2047)^1024)-1024;continue;}
+        if((op&0xFCu)!=0x64u || p.words<4)continue;          // textured variable-size rectangle
+        const unsigned width=w[3]&1023,height=(w[3]>>16)&511;
+        const int y=((int((w[1]>>16)&2047)^1024)-1024)+oy;
+        if(width>=256 && height>=64 && y<int(area.top))return true;
+    }
+    return false;
+}
 bool geometry_samples_unheld(const Frame& old_frame,const Frame& new_frame,double alpha,GeometrySamples& result);
 bool geometry_samples(const Frame& old_frame,const Frame& new_frame,double alpha,GeometrySamples& result) {
-    const bool ok=geometry_samples_unheld(old_frame,new_frame,alpha,result);
+    bool ok=geometry_samples_unheld(old_frame,new_frame,alpha,result);
     // Only the live pair carries shot state (debug commands on copied frames are not judged).
     if(&new_frame!=published.get() || &old_frame!=previous_gpu_frame.get())return ok;
+    if(ok && interp_sprite_guard.load(std::memory_order_relaxed) && !shot_play_phase(new_frame.phase) && frame_offtop_sprite(new_frame)) {
+        ++sprite_guarded;result.error="large sprite above the draw area";result.paired=0;ok=false;
+    }
     ShotState& st=shot_state;
     if(st.verdict_serial!=new_frame.serial+1 || st.epoch!=new_frame.epoch) {
         shot_report();
@@ -1612,8 +1691,27 @@ bool geometry_samples(const Frame& old_frame,const Frame& new_frame,double alpha
             new_frame.epoch,old_frame.serial,new_frame.serial,old_frame.phase,new_frame.phase,raw_ok,cut);
         st.verdict_serial=new_frame.serial+1;
         static const bool shot_diag=[]{const char* d=std::getenv("PSX_X_INTERP_SHOT_DIAG");return d && *d=='1';}();
-        if(shot_diag)std::fprintf(stderr,"[shot] t=%.3fs s=%llu ph=%u/%u ok=%d paired=%u shown=%d held=%d err=%s\n",SDL_GetTicks()/1000.0,
-            (unsigned long long)new_frame.serial,old_frame.phase,new_frame.phase,int(ok),result.paired,int(st.verdict_shown),int(st.held),ok?"-":result.error);
+        if(shot_diag)std::fprintf(stderr,"[shot] t=%.3fs s=%llu ph=%u/%u cov=%.3f area=%u,%u fbtex=%u/%u pk=%zu ok=%d paired=%u shown=%d held=%d err=%s\n",SDL_GetTicks()/1000.0,
+            (unsigned long long)new_frame.serial,old_frame.phase,new_frame.phase,frame_list_coverage(new_frame),new_frame.environment.area.left,new_frame.environment.area.top,
+            frame_fb_textures(new_frame,old_frame.environment.area),frame_fb_textures(new_frame,new_frame.environment.area),new_frame.packets.size(),int(ok),result.paired,int(st.verdict_shown),int(st.held),ok?"-":result.error);
+        static const char* shot_dump=std::getenv("PSX_X_INTERP_SHOT_DUMP"); // diag: dir; dumps the frame lists once at SHOT_DUMP_AT s
+        static const double shot_dump_at=[]{const char* d=std::getenv("PSX_X_INTERP_SHOT_DUMP_AT");return d?std::atof(d):0.0;}();
+        static int shot_dumped=0;
+        if(shot_dump && shot_dumped<4 && SDL_GetTicks()/1000.0>=shot_dump_at) {
+            char path[512];std::snprintf(path,sizeof path,"%s/list_%llu.txt",shot_dump,(unsigned long long)new_frame.serial);
+            if(FILE* o=std::fopen(path,"w")) {
+                const auto& ar=new_frame.environment.area;
+                std::fprintf(o,"serial %llu area %u,%u-%u,%u off %d,%d mode %08x packets %zu\n",(unsigned long long)new_frame.serial,ar.left,ar.top,ar.right,ar.bottom,ar.offset_x,ar.offset_y,new_frame.environment.mode,new_frame.packets.size());
+                for(const Packet& pk:new_frame.packets) {
+                    const uint32_t* w=new_frame.commands.data()+pk.first;
+                    std::fprintf(o,"%08x ui=%d src=%d:",pk.address,int(pk.ui),int(pk.source[0]!=0));
+                    for(unsigned i=0;i<pk.words && i<13;++i)std::fprintf(o," %08x",w[i]);
+                    std::fputc('\n',o);
+                }
+                std::fclose(o);
+            }
+            ++shot_dumped;
+        }
         if(shot_diag && !result.paired) {
             // why nothing paired: key components that differ between the frames
             std::unordered_set<uint64_t> lo,ln,dlo,dln;unsigned zo=0,zn=0;
@@ -1647,6 +1745,16 @@ struct ZoomInit {ZoomInit() {
         const int was=psx_presentation_scene_zoom();psx_presentation_scene_set_zoom(value[0]=='1');
         std::snprintf(msg,cap,"camera zoom blend %s (was %s)",value[0]=='1'?"ON":"OFF",was?"ON":"OFF");return 0;});
 }} zoom_init;
+struct SpriteGuardInit {SpriteGuardInit() {
+    const char* v=std::getenv("PSX_X_INTERP_SPRITE_GUARD");interp_sprite_guard=v && *v && std::strcmp(v,"0")!=0;
+    std::fprintf(stderr,"[interp] PSX_X_INTERP_SPRITE_GUARD %s (outside play a frame with a large sprite starting above its draw area is shown native; live key PSX_X_INTERP_SPRITE_GUARD=0|1)%c",
+        interp_sprite_guard.load()?"ON":"OFF",10);
+    std::fflush(stderr);
+    psx_live_register("PSX_X_INTERP_SPRITE_GUARD",[](const char* value,char* msg,size_t cap)->int {
+        if(!value || (std::strcmp(value,"0") && std::strcmp(value,"1")))return -1;
+        const bool on=value[0]=='1',was=interp_sprite_guard.exchange(on);
+        std::snprintf(msg,cap,"large off-top sprite guard %s (was %s)",on?"ON":"OFF",was?"ON":"OFF");return 0;});
+}} sprite_guard_init;
 struct ShotHoldInit {ShotHoldInit() {
     const char* v=std::getenv("PSX_X_INTERP_SHOT_HOLD");interp_shot_hold=v && *v && std::strcmp(v,"0")!=0;
     const char* r=std::getenv("PSX_X_INTERP_SHOT_HOLD_RECOVER");interp_shot_recover=r && *r ? uint32_t(std::max(0,std::atoi(r))) : 0u;
@@ -2213,6 +2321,14 @@ extern "C" int ape_presentation_shot_selftest() {
     st=ShotState{};for(auto& x:shot_stats)x=ShotStats{};
     pair(false,0,true);pair(false,0,false);pair(false,0,true);pair(false,0,true,false,0,1);
     check(shot_stats[0].flips==4 && shot_stats[0].gaps==1,18);   // OFF: on, off, on, (gap = off), on
+    // PSX_X_INTERP_SPRITE_GUARD detector: the title sky sprite (384x128 at y=-115) in both buffers; a small or on-area sprite is not
+    {Frame f;f.environment.area={0,0,383,239,0,0};
+     f.commands={0x65bbbbbbu,0xff8d0000u,0x3f5840acu,0x00800180u};f.packets.resize(1);f.packets[0].first=0;f.packets[0].words=4;
+     check(frame_offtop_sprite(f),19);
+     f.environment.area={0,256,383,495,0,256};check(frame_offtop_sprite(f),20);   // y=-115+256=141 < 256
+     f.commands[1]=0x00180040u;check(!frame_offtop_sprite(f),21);                   // y=24+256 inside
+     f.commands[1]=0xff8d0000u;f.commands[3]=0x00100100u;check(!frame_offtop_sprite(f),22); // 256x16: small
+    }
     for(auto& x:shot_stats)x=ShotStats{};
     return fail;
 }
