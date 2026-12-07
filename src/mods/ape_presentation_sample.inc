@@ -730,6 +730,7 @@ struct FastPair {
     bool have_linear=false;int16_t camera_linear[9]{},old_camera_linear[9]{},lens_linear[9]{};
     // PSX_X_INTERP_REPROJECT: the newer frame's camera of a successfully built pair.
     bool reproject_ok=false;PsxPresentationCamera new_camera{};double new_inverse[9]{};
+    PsxPresentationCamera old_camera{};double old_inverse[9]{}; // PSX_X_INTERP_SWING_TRAIL: older frame's camera
     FastScene old_scene,new_scene;
     const Batch* b=nullptr;FastFrame* frame=nullptr;
     uint32_t objects=0;
@@ -829,6 +830,7 @@ void fast_pair_build(FastPair& p,const Frame& old_frame,const Frame& new_frame) 
     if(next==1 || !psx_presentation_scene_seal(old_scene) || !psx_presentation_scene_seal(new_scene))return fail("no qualified sealed objects");
     p.objects=next-1;p.b=b;p.frame=&nf;
     p.reproject_ok=true;p.new_camera=new_camera;std::memcpy(p.new_inverse,new_inverse,sizeof p.new_inverse);
+    p.old_camera=old_camera;std::memcpy(p.old_inverse,old_inverse,sizeof p.old_inverse);
     split.lap(S_SCENE);
 }
 // sample_derived() with the frame's sorted source table instead of an unordered_map.
@@ -1066,6 +1068,84 @@ void sling_reticle_emitted(CPUState* cpu,uint32_t) {
     const double depth[4]={double(sz),double(sz),double(sz),double(sz)};
     billboard_record(packet,depth);++gfx_recorded;
 }
+// PSX_X_INTERP_SWING_TRAIL (OFF by default; live key PSX_X_INTERP_SWING_TRAIL=0|1). The Stun Club swing trail is a
+// history ring (0x800B8AB4, 12 entries of 20 bytes: two world points = blade base/tip + a life byte; head index at
+// 0x800B8AB0), pushed once per logic tick by 0x8001F8B0 and drawn by 0x8001F954 as untextured semi-transparent
+// gouraud quads (0x3A) between consecutive entries, newest first. The quads carry no source token (world points
+// through the world camera, so PGXP depth only). Natively the whole newest segment appears at once each tick, so in
+// interpolated images the trail head sat at the NEW blade while the blade itself was drawn mid-swing (the trail led
+// the club and snapped forward every tick).
+// Hook 0x8001FB10 (quad complete; a1 = cmd+0x1C, s1 = newer entry, corners 0/1 = s1 base/tip, 2/3 = older entry)
+// records the four corner depths (SZ0..SZ3) and whether s1 is the ring head. In interpolated images every trail
+// quad is re-projected through the camera change at its depth; in the head quad the two newest corners are moved
+// from the older frame's head to the newer one (base linear, base->tip direction slerped in view space), so the
+// head follows the interpolated blade and the newest segment grows in instead of popping. No added latency, no
+// extra polygons (at alpha 0 the new segment has zero width; the older segments are the same world points).
+std::atomic<bool> interp_swing_trail{false};
+struct TrailRecord {uint32_t first,words[4];double depth[4];bool head;};
+struct TrailFrame {uint64_t serial=0;std::vector<TrailRecord> records;};
+TrailFrame trail_frames[4];
+std::atomic<uint64_t> trail_recorded{0},trail_rejected{0},trail_used{0},trail_heads{0},trail_head_moved{0},trail_no_old_head{0};
+std::atomic<uint64_t> trail_shift_sum_mpx{0},trail_shift_max_mpx{0},trail_shift_n{0};
+void trail_quad_emitted(CPUState* cpu,uint32_t) {
+    if(!open || !writing || !interp_swing_trail.load(std::memory_order_relaxed))return;
+    const uint32_t cmd=cpu->gpr[5]-0x1Cu;
+    if(!ram(cmd,32,4)) {++trail_rejected;return;}
+    TrailRecord r{};r.first=cmd&0xFFFFFFu;
+    for(unsigned i=0;i<4;++i){r.words[i]=psx_mod_read_word(cmd+4+8*i);r.depth[i]=double(cpu->gte_data[16+i]&0xFFFFu);}
+    // corner 3 was just projected (RTPS): its packet word must be SXY2
+    if(r.words[3]!=cpu->gte_data[14] || !(r.depth[0]>0 && r.depth[1]>0 && r.depth[2]>0 && r.depth[3]>0)) {++trail_rejected;return;}
+    const uint32_t head=psx_mod_read_word(0x800B8AB0u);
+    r.head=head<12 && cpu->gpr[17]==0x800B8AB4u+20u*head;
+    std::lock_guard<std::mutex> lock(billboard_mutex);
+    TrailFrame& f=trail_frames[writing->serial&3];
+    if(f.serial!=writing->serial){f.serial=writing->serial;f.records.clear();}
+    if(f.records.size()<256){f.records.push_back(r);++trail_recorded;}
+}
+// The record of a frame's packet (address + four corner words), from the frame's or the previous serial's list.
+bool trail_lookup(const Frame& f,const Packet& packet,TrailRecord& out) {
+    if(packet.words!=8)return false;
+    const uint32_t* w=f.commands.data()+packet.first;
+    std::lock_guard<std::mutex> lock(billboard_mutex);
+    for(uint64_t serial:{f.serial,f.serial-1}) {
+        const TrailFrame& t=trail_frames[serial&3];
+        if(t.serial!=serial)continue;
+        for(const auto& r:t.records)
+            if(r.first==(packet.address&0xFFFFFFu) && w[1]==r.words[0] && w[3]==r.words[1] && w[5]==r.words[2] && w[7]==r.words[3]) {out=r;return true;}
+    }
+    return false;
+}
+// Corners 0/1 (base, tip) of a frame's head quad, re-projected from that frame's camera into `to`.
+bool trail_head_view(const Frame& f,const PsxPresentationCamera& cam,const double inv[9],const PsxPresentationCamera& to,double view[2][3]) {
+    for(const Packet& packet:f.packets) {
+        if(packet.ui)continue;
+        const uint32_t* w=f.commands.data()+packet.first;
+        if((w[0]>>24)!=0x3Au && (w[0]>>24)!=0x38u)continue;
+        TrailRecord r;
+        if(!trail_lookup(f,packet,r) || !r.head)continue;
+        for(unsigned j=0;j<2;++j) {
+            const uint32_t xy=w[1+2*j];
+            const double x=((int32_t(xy&2047)^1024)-1024)+packet.fraction_x[j],y=((int32_t((xy>>16)&2047)^1024)-1024)+packet.fraction_y[j];
+            if(!reproject_point(cam,inv,to,x,y,r.depth[j],view[j]))return false;
+        }
+        return true;
+    }
+    return false;
+}
+// Head corners at `alpha`: base linear, base->tip direction slerped (the blade swings about the hand).
+void trail_head_mix(const double o[2][3],const double n[2][3],double a,double out[2][3]) {
+    double d0[3],d1[3],l0=0,l1=0,dot=0;
+    for(unsigned k=0;k<3;++k){out[0][k]=o[0][k]*(1-a)+n[0][k]*a;d0[k]=o[1][k]-o[0][k];d1[k]=n[1][k]-n[0][k];l0+=d0[k]*d0[k];l1+=d1[k]*d1[k];}
+    l0=std::sqrt(l0);l1=std::sqrt(l1);
+    if(!(l0>1e-9) || !(l1>1e-9)) {for(unsigned k=0;k<3;++k)out[1][k]=o[1][k]*(1-a)+n[1][k]*a;return;}
+    for(unsigned k=0;k<3;++k){d0[k]/=l0;d1[k]/=l1;dot+=d0[k]*d1[k];}
+    dot=std::max(-1.0,std::min(1.0,dot));
+    const double th=std::acos(dot),len=l0*(1-a)+l1*a;double wa=1-a,wb=a;
+    if(th>1e-4 && th<3.1) {const double sn=std::sin(th);wa=std::sin((1-a)*th)/sn;wb=std::sin(a*th)/sn;}
+    double dir[3],dn=0;for(unsigned k=0;k<3;++k){dir[k]=wa*d0[k]+wb*d1[k];dn+=dir[k]*dir[k];}
+    dn=std::sqrt(dn);if(!(dn>1e-9)){for(unsigned k=0;k<3;++k)out[1][k]=o[1][k]*(1-a)+n[1][k]*a;return;}
+    for(unsigned k=0;k<3;++k)out[1][k]=out[0][k]+dir[k]/dn*len;
+}
 // Per-corner depths of a recorded packet of frame `f`; false when none.
 bool billboard_depth(const Frame& f,const Packet& packet,double depth[4]) {
     // The list drawn at a frame's DrawOTag was mostly built during the previous frame (double-buffered OT):
@@ -1099,6 +1179,10 @@ void reproject_unknown(const Frame& f,const FastPair& p,GeometrySamples& result)
         if(!unknown)continue;
         const bool all_depth=[&]{for(unsigned j=0;j<n;++j)if(!(packet.q[j]>0))return false;return true;}();
         bool billboard=false;double billboard_z[4]{};
+        TrailRecord trail{};bool is_trail=false;
+        if(interp_swing_trail.load(std::memory_order_relaxed) && n==4 && shaded && !texture && trail_lookup(f,packet,trail)) {
+            is_trail=true;billboard=true;for(unsigned j=0;j<4;++j)billboard_z[j]=trail.depth[j];++trail_used;
+        } else
         if((interp_billboard.load(std::memory_order_relaxed) || interp_gadget_fx.load(std::memory_order_relaxed)) && n==4 && texture && !shaded) {
             billboard=billboard_depth(f,packet,billboard_z);
             if(billboard)++bb_used;else if(!all_depth)++bb_missing;
@@ -1122,6 +1206,24 @@ void reproject_unknown(const Frame& f,const FastPair& p,GeometrySamples& result)
             shift=std::max(shift,moved);
         }
         if(!ok)continue;
+        if(is_trail && trail.head) {
+            ++trail_heads;
+            double ov[2][3],mix[2][3];
+            if(p.old_frame && trail_head_view(*p.old_frame,p.old_camera,p.old_inverse,result.camera,ov)) {
+                const double nv[2][3]={{corner[0].view[0],corner[0].view[1],corner[0].view[2]},{corner[1].view[0],corner[1].view[1],corner[1].view[2]}};
+                trail_head_mix(ov,nv,result.alpha,mix);
+                const auto& c=result.camera;
+                for(unsigned j=0;j<2;++j) {
+                    if(!(mix[j][2]>std::max(1.0,c.near_z)))continue;
+                    const double sx=c.focal_x*corner[j].view[0]/corner[j].view[2],sy=c.focal_y*corner[j].view[1]/corner[j].view[2];
+                    const double mx=c.focal_x*mix[j][0]/mix[j][2],my=c.focal_y*mix[j][1]/mix[j][2];
+                    const double d=std::hypot(mx-sx,my-sy);
+                    if(result.alpha>.4 && result.alpha<.6){++trail_shift_n;trail_shift_sum_mpx+=uint64_t(d*1000);const uint64_t m=uint64_t(d*1000);for(uint64_t q=trail_shift_max_mpx.load();m>q && !trail_shift_max_mpx.compare_exchange_weak(q,m););}
+                    for(unsigned k=0;k<3;++k)corner[j].view[k]=mix[j][k];
+                }
+                ++trail_head_moved;
+            } else ++trail_no_old_head;
+        }
         if(mid) {const uint64_t m=uint64_t(std::min(shift,1e6)*1000);++mid_packets;shift_sum+=m;shift_max=std::max(shift_max,m);if(shift>1)++over1;}
         for(unsigned j=0;j<n;++j) {
             const uint64_t token=ReprojectToken|(uint64_t(k)<<2)|j;
@@ -1140,6 +1242,13 @@ void reproject_unknown(const Frame& f,const FastPair& p,GeometrySamples& result)
             (unsigned long long)reproject_packets.exchange(0),(unsigned long long)reproject_no_depth.exchange(0),
             (unsigned long long)reproject_fail.exchange(0),(unsigned long long)reproject_guarded.exchange(0),(unsigned long long)mp,mp?sum/1000.0/mp:0.0,
             reproject_shift_max_mpx.exchange(0)/1000.0,(unsigned long long)reproject_shift_over1.exchange(0),10);
+        if(interp_swing_trail.load()) {
+            const uint64_t sn=trail_shift_n.exchange(0),ss=trail_shift_sum_mpx.exchange(0);
+            std::fprintf(stderr,"[interp-trail] t=%.1fs recorded=%llu rejected=%llu used=%llu heads=%llu moved=%llu no_old_head=%llu | mid-frame head shift px: n=%llu mean=%.2f max=%.2f%c",now_ms/1000.0,
+                (unsigned long long)trail_recorded.exchange(0),(unsigned long long)trail_rejected.exchange(0),(unsigned long long)trail_used.exchange(0),
+                (unsigned long long)trail_heads.exchange(0),(unsigned long long)trail_head_moved.exchange(0),(unsigned long long)trail_no_old_head.exchange(0),
+                (unsigned long long)sn,sn?ss/1000.0/sn:0.0,trail_shift_max_mpx.exchange(0)/1000.0,10);
+        }
         if(interp_gadget_fx.load())
             std::fprintf(stderr,"[interp-tags] t=%.1fs gadget-fx recorded=%llu rejected=%llu%c",now_ms/1000.0,
                 (unsigned long long)gfx_recorded.exchange(0),(unsigned long long)gfx_rejected.exchange(0),10);
@@ -1192,7 +1301,7 @@ bool geometry_samples(const Frame& old_frame,const Frame& new_frame,double alpha
             }
     }
     result=*fast; // shares the pair's vertex table (valid until the next sample of any pair)
-    if(ok && (interp_reproject.load(std::memory_order_relaxed) || interp_billboard.load(std::memory_order_relaxed) || interp_gadget_fx.load(std::memory_order_relaxed)))reproject_unknown(new_frame,fast_pair,result);
+    if(ok && (interp_reproject.load(std::memory_order_relaxed) || interp_billboard.load(std::memory_order_relaxed) || interp_gadget_fx.load(std::memory_order_relaxed) || interp_swing_trail.load(std::memory_order_relaxed)))reproject_unknown(new_frame,fast_pair,result);
     gadget_diag(old_frame,new_frame,result,ok);
     return ok;
 }
@@ -1235,6 +1344,7 @@ int interp_flag_live(std::atomic<bool>& flag,const char* what,const char* value,
 }
 int interp_billboard_live(const char* v,char* m,size_t c) {return interp_flag_live(interp_billboard,"billboard re-projection",v,m,c);}
 int interp_gadget_fx_live(const char* v,char* m,size_t c) {return interp_flag_live(interp_gadget_fx,"gadget effect sprite re-projection",v,m,c);}
+int interp_swing_trail_live(const char* v,char* m,size_t c) {return interp_flag_live(interp_swing_trail,"Stun Club swing trail head interpolation",v,m,c);}
 int interp_polylines_live(const char* v,char* m,size_t c) {return interp_flag_live(interp_polylines,"polylines as native segments",v,m,c);}
 struct InterpTagsInit {
     InterpTagsInit() {
@@ -1245,6 +1355,9 @@ struct InterpTagsInit {
         const char* gfx=std::getenv("PSX_X_INTERP_GADGET_FX");interp_gadget_fx=gfx && *gfx && std::strcmp(gfx,"0")!=0;
         std::fprintf(stderr,"[interp] PSX_X_INTERP_GADGET_FX %s (hoop sparkles + sling reticle re-projected at their centre depth; live key PSX_X_INTERP_GADGET_FX=0|1)%c",interp_gadget_fx.load()?"ON":"OFF",10);
         psx_live_register("PSX_X_INTERP_GADGET_FX",interp_gadget_fx_live);
+        const char* st=std::getenv("PSX_X_INTERP_SWING_TRAIL");interp_swing_trail=st && *st && std::strcmp(st,"0")!=0;
+        std::fprintf(stderr,"[interp] PSX_X_INTERP_SWING_TRAIL %s (Stun Club swing trail re-projected, its head follows the interpolated blade; live key PSX_X_INTERP_SWING_TRAIL=0|1)%c",interp_swing_trail.load()?"ON":"OFF",10);
+        psx_live_register("PSX_X_INTERP_SWING_TRAIL",interp_swing_trail_live);
         const char* c=std::getenv("PSX_X_INTERP_POLYLINES");interp_polylines=c && *c && std::strcmp(c,"0")!=0;
         std::fprintf(stderr,"[interp] PSX_X_INTERP_POLYLINES %s (GP0 polylines drawn as native segments instead of failing the image; live key PSX_X_INTERP_POLYLINES=0|1)%c",interp_polylines.load()?"ON":"OFF",10);
         std::fflush(stderr);
