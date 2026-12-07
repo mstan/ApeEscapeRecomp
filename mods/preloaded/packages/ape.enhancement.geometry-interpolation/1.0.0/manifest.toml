@@ -3,7 +3,7 @@ id = "ape.enhancement.geometry-interpolation"
 version = "1.0.0"
 name = "Geometry Interpolation"
 author = "mstan"
-description = "60 FPS presentation from original camera, model and terrain geometry. Gameplay retains its native cadence."
+description = "Smoother motion built from the game's own camera, model and terrain geometry. Gameplay keeps its original timing."
 resolver = "declarative"
 save_compatibility = "shared"
 
@@ -13,8 +13,8 @@ disc_sha256 = "1ae17e78ebb8c782c7c1785b0a0bd7b0ee28235b8a0c83c8df887129899a852a"
 
 [[feature]]
 id = "geometry-interpolation"
-name = "60 FPS geometry interpolation"
-description = "Smooth supported gameplay on OpenGL or Vulkan. Native presentation is used when a complete geometry pair is unavailable."
+name = "Smooth frame rate (geometry interpolation)"
+description = "Shows smooth in-between frames at 60 FPS on OpenGL or Vulkan. Gameplay keeps its original timing. Scenes that can't be smoothed play as normal."
 group = "Display"
 default_enabled = false
 
