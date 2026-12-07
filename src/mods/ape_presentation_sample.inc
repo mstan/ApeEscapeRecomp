@@ -588,6 +588,8 @@ struct FastPair {
     uint64_t old_serial=0,new_serial=0,old_epoch=0,new_epoch=0;size_t old_batches=0,new_batches=0;
     const char* error=nullptr; // build failure, reported for every alpha of the pair
     bool have_linear=false;int16_t camera_linear[9]{},old_camera_linear[9]{},lens_linear[9]{};
+    // PSX_X_INTERP_REPROJECT: the newer frame's camera of a successfully built pair.
+    bool reproject_ok=false;PsxPresentationCamera new_camera{};double new_inverse[9]{};
     FastScene old_scene,new_scene;
     const Batch* b=nullptr;FastFrame* frame=nullptr;
     uint32_t objects=0;
@@ -606,7 +608,7 @@ bool fast_pair_matches(const FastPair& p,const Frame& o,const Frame& n) {
 void fast_pair_build(FastPair& p,const Frame& old_frame,const Frame& new_frame) {
     p.valid=true;p.old_frame=&old_frame;p.new_frame=&new_frame;p.old_serial=old_frame.serial;p.new_serial=new_frame.serial;
     p.old_epoch=old_frame.epoch;p.new_epoch=new_frame.epoch;p.old_batches=old_frame.batches.size();p.new_batches=new_frame.batches.size();
-    p.error=nullptr;p.have_linear=false;p.b=nullptr;p.frame=nullptr;p.objects=0;p.identity.clear();
+    p.error=nullptr;p.have_linear=false;p.reproject_ok=false;p.b=nullptr;p.frame=nullptr;p.objects=0;p.identity.clear();
     p.result.vertices.map->clear();p.result.camera={};p.mapped=false;p.targets.clear();p.derived.clear();
     ++interp_fast_builds;
     SplitClock split;
@@ -686,6 +688,7 @@ void fast_pair_build(FastPair& p,const Frame& old_frame,const Frame& new_frame) 
     }
     if(next==1 || !psx_presentation_scene_seal(old_scene) || !psx_presentation_scene_seal(new_scene))return fail("no qualified sealed objects");
     p.objects=next-1;p.b=b;p.frame=&nf;
+    p.reproject_ok=true;p.new_camera=new_camera;std::memcpy(p.new_inverse,new_inverse,sizeof p.new_inverse);
     split.lap(S_SCENE);
 }
 // sample_derived() with the frame's sorted source table instead of an unordered_map.
@@ -804,6 +807,89 @@ void report_split() {
         (unsigned long long)interp_fast_mismatches.load());
     std::fflush(stderr);
 }
+// PSX_X_INTERP_REPROJECT (OFF by default; live key PSX_X_INTERP_REPROJECT=0|1). Polygons whose corners carry no
+// source token (effects: water ripples/splashes/bubbles, dust, sparks, the swim wake...) are otherwise drawn at the
+// newer frame's native screen position in an interpolated image, so they move with the camera at 30 Hz while the
+// world around them moves at 60 Hz (they judder against it whenever the camera turns or follows). With the switch
+// ON, such a polygon is re-projected through the camera change instead: each native corner (packet XY + PGXP
+// fraction, PGXP depth) is lifted into the newer frame's view, then to world, then into the interpolated camera.
+// Only the camera motion is interpolated; the effect's own motion stays at the game's 30 Hz. At alpha 1 the result
+// is the native position again (round trip). Skipped (left native, as before): HUD packets, partly-sourced
+// polygons, any corner without PGXP depth (2D/screen-space prims have none), and pairs without a built camera.
+// Corners get synthetic tokens (bit 63 set, never produced by capture) that only this pair's sample table maps.
+std::atomic<bool> interp_reproject{false};
+std::atomic<uint64_t> reproject_packets{0},reproject_no_depth{0},reproject_fail{0};
+// Shift (native -> re-projected screen position, packet pixels) at mid-frame samples: the judder this removes.
+std::atomic<uint64_t> reproject_mid_packets{0},reproject_shift_sum_mpx{0},reproject_shift_max_mpx{0},reproject_shift_over1{0};
+constexpr uint64_t ReprojectToken=uint64_t(1)<<63;
+constexpr double ReprojectMaxShift=48; // packet pixels (384-wide space); larger = refuse, keep native
+std::atomic<uint64_t> reproject_guarded{0};
+// Native corner (packet-space screen x/y, view depth z) -> view position in camera `to`, via world.
+bool reproject_point(const PsxPresentationCamera& from,const double from_inverse[9],const PsxPresentationCamera& to,
+    double x,double y,double z,double out[3]) {
+    if(!(z>0) || !from.focal_x || !from.focal_y)return false;
+    const double view[3]={(x-from.center_x)*z/from.focal_x,(y-from.center_y)*z/from.focal_y,z};
+    double calibrated[3]={view[0],view[1],view[2]};
+    if(from.flags&PSX_PRESENTATION_CAMERA_VIEW_LINEAR)
+        for(unsigned row=0;row<3;++row) {calibrated[row]=0;for(unsigned col=0;col<3;++col)calibrated[row]+=from_inverse[row*3+col]*view[col];}
+    double world[3];
+    return psx_presentation_pose_point(&from.pose,calibrated,0,world) && psx_presentation_pose_point(&to.pose,world,1,out) &&
+        std::isfinite(out[0]) && std::isfinite(out[1]) && std::isfinite(out[2]);
+}
+void reproject_unknown(const Frame& f,const FastPair& p,GeometrySamples& result) {
+    if(!p.reproject_ok)return;
+    uint64_t done=0,no_depth=0,failed=0,guarded=0;
+    const bool mid=result.alpha>.4 && result.alpha<.6;uint64_t mid_packets=0,shift_sum=0,shift_max=0,over1=0;
+    for(size_t k=0;k<f.packets.size();++k) {
+        Packet& packet=const_cast<Packet&>(f.packets[k]); // only source[] is written, with tokens no capture makes
+        if(packet.ui)continue;
+        const uint32_t* w=f.commands.data()+packet.first;const unsigned op=w[0]>>24;
+        if((op&0xE0u)!=0x20u)continue;
+        const bool texture=(op&4)!=0,shaded=(op&16)!=0;
+        const unsigned n=(op&8)?4:3,stride=1+unsigned(texture)+unsigned(shaded);
+        if(packet.words!=n*stride+unsigned(!shaded))continue;
+        bool unknown=true;
+        for(unsigned j=0;j<n;++j)if(packet.source[j] && !(packet.source[j]&ReprojectToken))unknown=false;
+        if(!unknown)continue;
+        PsxPresentationSample corner[4]{};bool ok=true;double shift=0;
+        for(unsigned j=0;j<n && ok;++j) {
+            if(!(packet.q[j]>0)) {++no_depth;ok=false;break;}
+            const uint32_t xy=w[1+j*stride];
+            const double x=((int32_t(xy&2047)^1024)-1024)+packet.fraction_x[j];
+            const double y=((int32_t((xy>>16)&2047)^1024)-1024)+packet.fraction_y[j];
+            if(!reproject_point(p.new_camera,p.new_inverse,result.camera,x,y,1.0/packet.q[j],corner[j].view)) {++failed;ok=false;break;}
+            corner[j].interpolated=1;
+            // Guard: a corner near/behind the camera plane or moved further than any half-frame camera step
+            // plausibly moves a world point (depth error, clamped GTE depth) keeps the whole polygon native.
+            const auto& c=result.camera;double v[3]={corner[j].view[0],corner[j].view[1],corner[j].view[2]};
+            if(c.flags&PSX_PRESENTATION_CAMERA_VIEW_LINEAR)
+                for(unsigned r=0;r<3;++r){v[r]=0;for(unsigned q=0;q<3;++q)v[r]+=c.view_linear[r*3+q]*corner[j].view[q];}
+            const double moved=v[2]>0?std::hypot(c.center_x+c.focal_x*v[0]/v[2]-x,c.center_y+c.focal_y*v[1]/v[2]-y):1e9;
+            if(!(v[2]>=std::max(1.0,c.near_z)) || !(moved<=ReprojectMaxShift)) {++guarded;ok=false;break;}
+            shift=std::max(shift,moved);
+        }
+        if(!ok)continue;
+        if(mid) {const uint64_t m=uint64_t(std::min(shift,1e6)*1000);++mid_packets;shift_sum+=m;shift_max=std::max(shift_max,m);if(shift>1)++over1;}
+        for(unsigned j=0;j<n;++j) {
+            const uint64_t token=ReprojectToken|(uint64_t(k)<<2)|j;
+            packet.source[j]=token;(*result.vertices.map)[token]=corner[j];
+        }
+        ++done;
+    }
+    reproject_packets+=done;reproject_no_depth+=no_depth;reproject_fail+=failed;reproject_guarded+=guarded;
+    reproject_mid_packets+=mid_packets;reproject_shift_sum_mpx+=shift_sum;reproject_shift_over1+=over1;
+    for(uint64_t m=reproject_shift_max_mpx.load();shift_max>m && !reproject_shift_max_mpx.compare_exchange_weak(m,shift_max););
+    static uint64_t win_ms=0;const uint64_t now_ms=SDL_GetTicks();
+    if(!win_ms)win_ms=now_ms;
+    if(now_ms-win_ms>=5000) {
+        const uint64_t mp=reproject_mid_packets.exchange(0),sum=reproject_shift_sum_mpx.exchange(0);
+        std::fprintf(stderr,"[interp-reproject] t=%.1fs packets=%llu no_depth=%llu failed=%llu guarded=%llu (5 s window, all alphas) | mid-frame shift px: packets=%llu mean=%.2f max=%.2f >1px=%llu%c",now_ms/1000.0,
+            (unsigned long long)reproject_packets.exchange(0),(unsigned long long)reproject_no_depth.exchange(0),
+            (unsigned long long)reproject_fail.exchange(0),(unsigned long long)reproject_guarded.exchange(0),(unsigned long long)mp,mp?sum/1000.0/mp:0.0,
+            reproject_shift_max_mpx.exchange(0)/1000.0,(unsigned long long)reproject_shift_over1.exchange(0),10);
+        std::fflush(stderr);win_ms=now_ms;
+    }
+}
 uint64_t interp_fast_total[3]{}; // compares, builds, reuses since boot (the windows above reset)
 // Entry point used by every caller. The fast path serves only the live pair (the published frames),
 // read like prepare_display_sample reads them: on the GL owner, or by a debug command that holds
@@ -830,6 +916,7 @@ bool geometry_samples(const Frame& old_frame,const Frame& new_frame,double alpha
             }
     }
     result=*fast; // shares the pair's vertex table (valid until the next sample of any pair)
+    if(ok && interp_reproject.load(std::memory_order_relaxed))reproject_unknown(new_frame,fast_pair,result);
     return ok;
 }
 extern "C" int psx_live_register(const char* key,int (*handler)(const char* value,char* msg,size_t msg_cap));
@@ -849,6 +936,51 @@ struct InterpFastInit {
         psx_live_register("PSX_X_INTERP_FAST",interp_fast_live);
     }
 } interp_fast_init;
+int interp_reproject_live(const char* value,char* msg,size_t cap) {
+    if(!value || (std::strcmp(value,"0") && std::strcmp(value,"1")))return -1;
+    const bool on=value[0]=='1',was=interp_reproject.exchange(on);
+    std::snprintf(msg,cap,"re-project unsourced polygons through the camera change %s (was %s)",on?"ON":"OFF",was?"ON":"OFF");return 0;
+}
+struct InterpReprojectInit {
+    InterpReprojectInit() {
+        const char* value=std::getenv("PSX_X_INTERP_REPROJECT");
+        interp_reproject=value && *value && std::strcmp(value,"0")!=0;
+        std::fprintf(stderr,"[interp] PSX_X_INTERP_REPROJECT %s (unsourced 3D polygons follow the interpolated camera; live key PSX_X_INTERP_REPROJECT=0|1)\n",
+            interp_reproject.load()?"ON":"OFF");
+        std::fflush(stderr);
+        psx_live_register("PSX_X_INTERP_REPROJECT",interp_reproject_live);
+    }
+} interp_reproject_init;
+} // namespace (reopened below)
+// Test accessor: PSX_X_INTERP_REPROJECT round trip. A native corner re-projected into the same camera must land on
+// the same screen point; into a camera turned/moved, it must equal the explicit world transform. Returns the worst
+// screen error in pixels (or -1 when a step refused).
+extern "C" double ape_presentation_reproject_selftest() {
+    PsxPresentationCamera a{};a.focal_x=320;a.focal_y=300;a.center_x=192;a.center_y=120;a.near_z=16;
+    a.pose.rotation[0]=std::cos(.2);a.pose.rotation[2]=std::sin(.2);for(double& v:a.pose.scale)v=1;
+    a.pose.position[0]=100;a.pose.position[1]=-50;a.pose.position[2]=2000;
+    double worst=0;
+    for(int linear=0;linear<2;++linear) {
+        PsxPresentationCamera c=a;double inverse[9]={1,0,0,0,1,0,0,0,1};
+        if(linear) {const double m[9]={1.25,0,0,0,1,.05,0,0,1};std::memcpy(c.view_linear,m,sizeof m);c.flags=PSX_PRESENTATION_CAMERA_VIEW_LINEAR;
+            if(!inverse_linear(c.view_linear,inverse))return -1;}
+        const double xs[3][3]={{10.25,20.5,300},{191,119,4000},{370.75,233,812}};
+        for(const auto& q:xs) {
+            double view[3];if(!reproject_point(c,inverse,c,q[0],q[1],q[2],view))return -1;
+            double v[3]={view[0],view[1],view[2]};
+            if(c.flags) for(unsigned r=0;r<3;++r){v[r]=0;for(unsigned k=0;k<3;++k)v[r]+=c.view_linear[r*3+k]*view[k];}
+            worst=std::max(worst,std::max(std::abs(c.center_x+c.focal_x*v[0]/v[2]-q[0]),std::abs(c.center_y+c.focal_y*v[1]/v[2]-q[1])));
+            // into a moved camera: same world point
+            PsxPresentationCamera b=c;b.pose.position[0]+=40;b.pose.rotation[0]=std::cos(.25);b.pose.rotation[2]=std::sin(.25);
+            double vb[3],world[3],back[3];
+            if(!reproject_point(c,inverse,b,q[0],q[1],q[2],vb) || !psx_presentation_pose_point(&b.pose,vb,0,world))return -1;
+            double vc[3];if(!reproject_point(c,inverse,c,q[0],q[1],q[2],vc) || !psx_presentation_pose_point(&c.pose,vc,0,back))return -1;
+            for(unsigned k=0;k<3;++k)worst=std::max(worst,std::abs(world[k]-back[k])/q[2]);
+        }
+    }
+    return worst;
+}
+namespace {
 } // namespace (reopened below)
 // Test/diagnostic accessor (cumulative since boot): VERIFY compares, mismatches, pair builds, alpha reuses.
 extern "C" void ape_presentation_fast_stats(uint64_t* compares,uint64_t* mismatches,uint64_t* builds,uint64_t* reuses) {
