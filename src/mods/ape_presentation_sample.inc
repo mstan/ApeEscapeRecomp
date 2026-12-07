@@ -851,6 +851,8 @@ bool reproject_point(const PsxPresentationCamera& from,const double from_inverse
         std::isfinite(out[0]) && std::isfinite(out[1]) && std::isfinite(out[2]);
 }
 std::atomic<bool> interp_overlay_prims{false}; // PSX_X_INTERP_OVERLAY_PRIMS, see append_overlay_packets
+std::atomic<bool> interp_polylines{false}; // PSX_X_INTERP_POLYLINES, see append_interp_line
+std::atomic<uint64_t> polyline_drawn{0};
 // PSX_X_INTERP_BILLBOARD (OFF by default; live key PSX_X_INTERP_BILLBOARD=0|1). Water effect quads whose corners
 // are copied into the packet through plain LW/SW (no PGXP word lineage, so neither a source token nor a depth):
 //  - ripple rings, routine 0x8006FA10: per ring step two RTPS (inner/outer radius of the ring in the effect's own
@@ -1069,12 +1071,17 @@ int interp_flag_live(std::atomic<bool>& flag,const char* what,const char* value,
     std::snprintf(msg,cap,"%s %s (was %s)",what,on?"ON":"OFF",was?"ON":"OFF");return 0;
 }
 int interp_billboard_live(const char* v,char* m,size_t c) {return interp_flag_live(interp_billboard,"billboard re-projection",v,m,c);}
+int interp_polylines_live(const char* v,char* m,size_t c) {return interp_flag_live(interp_polylines,"polylines as native segments",v,m,c);}
 struct InterpTagsInit {
     InterpTagsInit() {
         const char* b=std::getenv("PSX_X_INTERP_BILLBOARD");interp_billboard=b && *b && std::strcmp(b,"0")!=0;
         std::fprintf(stderr,"[interp] PSX_X_INTERP_BILLBOARD %s (screen-space water rings re-projected at their centre depth; live key PSX_X_INTERP_BILLBOARD=0|1)%c",interp_billboard.load()?"ON":"OFF",10);
         std::fflush(stderr);
         psx_live_register("PSX_X_INTERP_BILLBOARD",interp_billboard_live);
+        const char* c=std::getenv("PSX_X_INTERP_POLYLINES");interp_polylines=c && *c && std::strcmp(c,"0")!=0;
+        std::fprintf(stderr,"[interp] PSX_X_INTERP_POLYLINES %s (GP0 polylines drawn as native segments instead of failing the image; live key PSX_X_INTERP_POLYLINES=0|1)%c",interp_polylines.load()?"ON":"OFF",10);
+        std::fflush(stderr);
+        psx_live_register("PSX_X_INTERP_POLYLINES",interp_polylines_live);
     }
 } interp_tags_init;
 // PSX_X_INTERP_OVERLAY_PRIMS (OFF by default; live key PSX_X_INTERP_OVERLAY_PRIMS=0|1). The Quick Gadget Select row
@@ -1170,6 +1177,17 @@ extern "C" void ape_presentation_fast_stats(uint64_t* compares,uint64_t* mismatc
     if(reuses)*reuses=interp_fast_total[2];
 }
 namespace {
+// PSX_X_INTERP_POLYLINES (OFF by default; live key PSX_X_INTERP_POLYLINES=0|1; needs PSX_X_INTERP_LINES). A GP0
+// polyline (0x48/0x58 family) made build_geometry_draws give up the whole interpolated image ("unsupported native
+// command requires whole-image fallback": Coral Cave near the shore, 26 frames per 50 s run). With the switch ON
+// it is drawn as its segments at native positions instead. The line test in build_geometry_draws
+// (ape_presentation_capture.cpp, a CONTRACT file) is redirected here with the function-like macro below, like
+// interpolated_phase: the contract file stays byte-identical. capture_list (above the include) is unaffected.
+inline bool interp_line_or_polyline(unsigned op,uint32_t words) {
+    if((op&0xE8u)==0x40u && words==((op&16u)?4u:3u))return true;
+    return interp_polylines.load(std::memory_order_relaxed) && (op&0xE8u)==0x48u && words>=((op&16u)?5u:4u);
+}
+#define plain_line(op_value,words_value) interp_line_or_polyline(op_value,words_value)
 // PSX_X_INTERP_LINES: one GP0 single line (0x40-0x47 mono, 0x50-0x57 shaded)
 // as the same 1-native-pixel quad as the Vulkan line path (line_quad). Endpoints
 // with GTE sources are sampled like polygon corners (near-plane clipped); others
@@ -1178,6 +1196,21 @@ bool append_interp_line(const Frame& f,const GeometrySamples* geometry,const Gpu
     const Packet& p,const uint32_t* w,float color5,std::vector<PsxPresentationTriangle>& triangles,
     std::vector<PsxPresentationMaterial>& materials,uint32_t& sampled_triangles,const char*& error) {
     const unsigned op=w[0]>>24;
+    if(op&8u) {
+        // PSX_X_INTERP_POLYLINES: a polyline (0x48-0x4F mono, 0x58-0x5F shaded; the packet ends with its
+        // terminator word) is drawn as its single-line segments, each at the newer frame's native position.
+        const bool shaded_poly=(op&16u)!=0;
+        const unsigned vertices=shaded_poly?(p.words-1)/2:p.words-2;
+        Packet segment=p;for(auto& token:segment.source)token=0;segment.words=shaded_poly?4:3;
+        for(unsigned i=0;i+1<vertices;++i) {
+            uint32_t seg[4];
+            if(shaded_poly) {
+                seg[0]=(w[2*i]&0xFFFFFFu)|((op&~8u)<<24);seg[1]=w[2*i+1];seg[2]=w[2*i+2]&0xFFFFFFu;seg[3]=w[2*i+3];
+            } else {seg[0]=(w[0]&0xFFFFFFu)|((op&~8u)<<24);seg[1]=w[1+i];seg[2]=w[2+i];}
+            if(!append_interp_line(f,nullptr,env,segment,seg,color5,triangles,materials,sampled_triangles,error))return false;
+        }
+        ++polyline_drawn;return true;
+    }
     const bool shaded=(op&16)!=0;
     PsxPresentationMaterial m{};m.texture_version=f.texture_version;m.filter=f.filter;
     m.texture_window=env.texture_window;m.texpage=uint16_t(env.mode&511);
