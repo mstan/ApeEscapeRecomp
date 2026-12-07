@@ -1631,6 +1631,22 @@ bool geometry_samples(const Frame& old_frame,const Frame& new_frame,double alpha
     if(ok && result.paired && !st.verdict_shown) {result.error="shot held native";return false;}
     return ok;
 }
+// PSX_X_INTERP_ZOOM (helper cutscene2; OFF by default; live key): the framework refused every pair whose camera
+// projection changed at all ("projection changes are discontinuities"). The opening's first shot zooms slowly
+// (focal +0.75 every 2-3 frames: 259.50 -> 260.25 -> 261.00 ...), so every 2nd-3rd pair had nothing paired
+// ("unknown geometry failure") and the image flipped between interpolated and native ~12 times a second. ON:
+// a small projection change (focal <= 10 %, centre <= 4 px, near <= 10 %) is blended (presentation_scene.c);
+// measured: slow zoom 0.3 %/pair, the opening's fast zoom-out at ~71 s 3.4 %/pair.
+struct ZoomInit {ZoomInit() {
+    const char* v=std::getenv("PSX_X_INTERP_ZOOM");psx_presentation_scene_set_zoom(v && *v && std::strcmp(v,"0")!=0);
+    std::fprintf(stderr,"[interp] PSX_X_INTERP_ZOOM %s (small camera zoom/projection changes blended instead of a native pair; live key PSX_X_INTERP_ZOOM=0|1)\n",
+        psx_presentation_scene_zoom()?"ON":"OFF");
+    std::fflush(stderr);
+    psx_live_register("PSX_X_INTERP_ZOOM",[](const char* value,char* msg,size_t cap)->int {
+        if(!value || (std::strcmp(value,"0") && std::strcmp(value,"1")))return -1;
+        const int was=psx_presentation_scene_zoom();psx_presentation_scene_set_zoom(value[0]=='1');
+        std::snprintf(msg,cap,"camera zoom blend %s (was %s)",value[0]=='1'?"ON":"OFF",was?"ON":"OFF");return 0;});
+}} zoom_init;
 struct ShotHoldInit {ShotHoldInit() {
     const char* v=std::getenv("PSX_X_INTERP_SHOT_HOLD");interp_shot_hold=v && *v && std::strcmp(v,"0")!=0;
     const char* r=std::getenv("PSX_X_INTERP_SHOT_HOLD_RECOVER");interp_shot_recover=r && *r ? uint32_t(std::max(0,std::atoi(r))) : 0u;
@@ -2189,6 +2205,36 @@ extern "C" int ape_presentation_shot_selftest() {
     st=ShotState{};pair(true,0,false);
     check(shot_decide(st,true,0,2,s,s+1,0,0,true,false),15);
     for(auto& x:shot_stats)x=ShotStats{};
+    return fail;
+}
+// Test accessor (cutscene2 helper): PSX_X_INTERP_ZOOM on two one-triangle scenes whose focal differs by 0.75.
+// Returns 0 when every expectation holds, else the number of the first failed check. Restores the switch.
+extern "C" int ape_presentation_zoom_selftest() {
+    int fail=0;const auto check=[&](bool ok,int id){if(!ok && !fail)fail=id;};
+    const int was=psx_presentation_scene_zoom();
+    PsxPresentationCamera ca{},cb{};
+    for(auto* c:{&ca,&cb}) {c->pose.rotation[0]=1;for(auto& x:c->pose.scale)x=1;c->center_x=192;c->center_y=120;c->near_z=173;}
+    ca.focal_x=259.5;ca.focal_y=256.8;cb.focal_x=260.25;cb.focal_y=257.54;cb.near_z=173.5;
+    PsxPresentationScene* sa=psx_presentation_scene_create(1,3,1,4);PsxPresentationScene* sb=psx_presentation_scene_create(1,3,1,4);
+    PsxPresentationVertex v[3]{};v[0].position[2]=1000;v[1].position[0]=10;v[1].position[2]=1000;v[2].position[1]=10;v[2].position[2]=1000;
+    PsxPresentationObject o{};o.identity=1;o.lifetime=7;o.topology=3;o.vertices=v;o.vertex_count=3;
+    o.pose.rotation[0]=1;for(auto& x:o.pose.scale)x=1;
+    const uint32_t dummy=0;uint32_t res=0;
+    const auto build=[&](PsxPresentationScene* sc,uint64_t tick,const PsxPresentationCamera& c) {
+        return psx_presentation_scene_begin(sc,1,tick,&c) && psx_presentation_scene_resource(sc,&dummy,4,&res) &&
+            psx_presentation_scene_append(sc,&o) && psx_presentation_scene_seal(sc);};
+    check(sa && sb && build(sa,1,ca) && build(sb,2,cb),1);
+    PsxPresentationSample out[3]{};PsxPresentationCamera cam{};
+    psx_presentation_scene_set_zoom(0);
+    check(psx_presentation_scene_sample(sa,sb,.5,&cam,out,3) && !out[0].interpolated && cam.focal_x==cb.focal_x,2); // OFF: refused
+    psx_presentation_scene_set_zoom(1);
+    check(psx_presentation_scene_sample(sa,sb,.5,&cam,out,3) && out[0].interpolated,3);
+    check(std::fabs(cam.focal_x-259.875)<1e-9 && std::fabs(cam.near_z-173.25)<1e-9,4);                             // blended
+    check(psx_presentation_scene_sample(sa,sb,0,&cam,out,3) && cam.focal_x==ca.focal_x && cam.focal_y==ca.focal_y,5);  // exact ends
+    check(psx_presentation_scene_sample(sa,sb,1,&cam,out,3) && cam.focal_x==cb.focal_x && cam.near_z==cb.near_z,6);
+    cb.focal_x=300;check(build(sb,2,cb) && psx_presentation_scene_sample(sa,sb,.5,&cam,out,3) && !out[0].interpolated,7); // big jump: cut
+    psx_presentation_scene_destroy(sa);psx_presentation_scene_destroy(sb);
+    psx_presentation_scene_set_zoom(was);
     return fail;
 }
 namespace {
