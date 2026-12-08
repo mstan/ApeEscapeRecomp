@@ -1,6 +1,7 @@
 #include "mod_plugins.h"
 
 #include <stdint.h>
+#include <string.h>
 
 /*
  * Quick Gadget Select - backport of the Ape Escape 2/3 gadget row.
@@ -390,15 +391,28 @@ static uint32_t ape_gpu_color(uint8_t red, uint8_t green, uint8_t blue) {
            ((uint32_t)blue << 16u);
 }
 
+/* The GP0 words of the row drawn at the latest VBlank (0 = no row). Read by the geometry interpolation
+ * (PSX_X_INTERP_OVERLAY_PRIMS, ape_presentation_sample.inc) to draw the row in interpolated images too. */
+static uint32_t ape_overlay_gp0_words[256];
+static unsigned ape_overlay_gp0_count;
+static uint32_t g_overlay_record[256];
+static unsigned g_overlay_recorded;
+
+static void ape_gp0(uint32_t word) {
+    psx_mod_write_word(PSX_GPU_GP0_ADDRESS, word);
+    if (g_overlay_recorded < 256u)
+        g_overlay_record[g_overlay_recorded++] = word;
+}
+
 static void ape_gpu_rect(int x, int y, int width, int height, uint32_t color) {
     if (width <= 0 || height <= 0)
         return;
 
-    psx_mod_write_word(PSX_GPU_GP0_ADDRESS, 0x60000000u | color);
-    psx_mod_write_word(PSX_GPU_GP0_ADDRESS,
+    ape_gp0( 0x60000000u | color);
+    ape_gp0(
                        ((uint32_t)(uint16_t)y << 16u) |
                            (uint32_t)(uint16_t)x);
-    psx_mod_write_word(PSX_GPU_GP0_ADDRESS,
+    ape_gp0(
                        ((uint32_t)(uint16_t)height << 16u) |
                            (uint32_t)(uint16_t)width);
 }
@@ -410,14 +424,14 @@ static void ape_gpu_native_gadget_icon(uint8_t gadget, int x, int y) {
     const uint8_t v = psx_mod_read_byte(descriptor + 1u);
     const uint16_t clut = psx_mod_read_half(descriptor + 2u);
 
-    psx_mod_write_word(PSX_GPU_GP0_ADDRESS, 0x65000000u);
-    psx_mod_write_word(PSX_GPU_GP0_ADDRESS,
+    ape_gp0( 0x65000000u);
+    ape_gp0(
                        ((uint32_t)(uint16_t)y << 16u) |
                            (uint32_t)(uint16_t)x);
-    psx_mod_write_word(PSX_GPU_GP0_ADDRESS,
+    ape_gp0(
                        ((uint32_t)clut << 16u) |
                            ((uint32_t)v << 8u) | (uint32_t)u);
-    psx_mod_write_word(PSX_GPU_GP0_ADDRESS,
+    ape_gp0(
                        ((uint32_t)APE_ICON_SIZE << 16u) |
                            (uint32_t)APE_ICON_SIZE);
 }
@@ -480,8 +494,8 @@ static void ape_draw_quick_select_row(uint8_t unlocked, uint8_t selected) {
      */
     saved_gpustat = psx_mod_read_word(PSX_GPU_GPUSTAT_ADDRESS);
     saved_texpage = saved_gpustat & 0x7FFu;
-    psx_mod_write_word(PSX_GPU_GP0_ADDRESS, 0xE2000000u);
-    psx_mod_write_word(PSX_GPU_GP0_ADDRESS, 0xE1000000u | APE_ICON_TEXPAGE);
+    ape_gp0( 0xE2000000u);
+    ape_gp0( 0xE1000000u | APE_ICON_TEXPAGE);
 
     ape_gpu_rect(x - 3, APE_ROW_Y - 3, total_width + 6,
                  APE_ICON_SIZE + 6, row_background);
@@ -506,7 +520,7 @@ static void ape_draw_quick_select_row(uint8_t unlocked, uint8_t selected) {
         x += APE_TILE_STEP;
     }
 
-    psx_mod_write_word(PSX_GPU_GP0_ADDRESS, 0xE1000000u | saved_texpage);
+    ape_gp0( 0xE1000000u | saved_texpage);
 }
 
 static void ape_apply_snapshot_swap(uint8_t gadget) {
@@ -564,6 +578,8 @@ static int ape_cancel_for_idle(void) {
 static void ape_quick_gadget_select_vblank(void) {
     uint8_t pressed_face_buttons;
     uint8_t just_pressed;
+
+    ape_overlay_gp0_count = 0u;
 
     if (!psx_mod_game_started()) {
         ape_reset_quick_select_state(0u, 0);
@@ -638,11 +654,24 @@ static void ape_quick_gadget_select_vblank(void) {
     if (g_quick_select_active) {
         const uint8_t unlocked =
             psx_mod_read_byte(APE_UNLOCKED_GADGETS_ADDRESS);
+        g_overlay_recorded = 0u;
         ape_draw_quick_select_row(unlocked, g_quick_selected_gadget);
+        memcpy(ape_overlay_gp0_words, g_overlay_record, g_overlay_recorded * sizeof(uint32_t));
+        ape_overlay_gp0_count = g_overlay_recorded;
     }
 }
 
+/* Read by the geometry interpolation (ape_presentation_sample.inc): PSX_X_INTERP_OVERLAY_NATIVE uses the row
+ * state, PSX_X_INTERP_OVERLAY_PRIMS the row's GP0 words (the row is drawn outside the display list). */
+extern int (*ape_interp_overlay_active)(void);
+extern const uint32_t* ape_overlay_gp0_words_ptr;
+extern const unsigned* ape_overlay_gp0_count_ptr;
+static int ape_quick_select_row_visible(void) { return g_quick_select_active ? 1 : 0; }
+
 PSX_MOD_CONSTRUCTOR(ape_register_quick_gadget_select_plugin) {
+    ape_interp_overlay_active = ape_quick_select_row_visible;
+    ape_overlay_gp0_words_ptr = ape_overlay_gp0_words;
+    ape_overlay_gp0_count_ptr = &ape_overlay_gp0_count;
     (void)psx_mod_register_vblank_plugin(
         "ape.gadgets.quick-select", ape_quick_gadget_select_vblank);
 }

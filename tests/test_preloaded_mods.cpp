@@ -49,6 +49,13 @@ int main(int argc, char** argv) {
             capture.features.front().channel != PSXRecompV4::ModChannel::Stable ||
             capture.features.front().hidden)
             return fail("geometry interpolation must be visible, stable and default-off");
+        const auto rate = std::find_if(capture.options.begin(), capture.options.end(),
+            [](const auto& o) {return o.id == "frame_rate";});
+        if (rate == capture.options.end() || rate->feature_id != "geometry-interpolation" ||
+            rate->type != PSXRecompV4::ModOptionType::Choice || rate->default_value != "60" ||
+            rate->choices.size() != 3 || rate->choices[0].value != "display" ||
+            rate->choices[1].value != "half" || rate->choices[2].value != "60")
+            return fail("geometry interpolation needs frame_rate display/half/60 (default 60)");
         if (fs::exists(fs::path(argv[2]) / "packages/ape.development.scene-capture"))
             return fail("development capture package must not remain in the catalog");
     }
@@ -87,7 +94,7 @@ int main(int argc, char** argv) {
              "ape.fmv.skip",
              "ape.gadgets.quick-select",
              "ape.fix.prop-visibility",
-             "ape.presentation.capture",
+             "ape.presentation.capture", "ape.presentation.unlocked-defaults",
              "ape.diagnostics",
              "ape.diagnostics.osd"}) {
         if (!PSXRecompV4::mod_register_activation_plugin(id, no_op_plugin))
@@ -115,10 +122,12 @@ int main(int argc, char** argv) {
     if (!manager.set_feature_enabled("ape.enhancement.geometry-interpolation",
             "geometry-interpolation", true, &error)) return fail(error);
     const auto geometry_plan = manager.resolve(kGameId, "", kDiscSha256);
-    if (!geometry_plan.ok || geometry_plan.plugins.size() != 4 ||
+    if (!geometry_plan.ok || geometry_plan.plugins.size() != 5 ||
         std::none_of(geometry_plan.plugins.begin(),geometry_plan.plugins.end(),
-            [](const auto& plugin) {return plugin.id == "ape.presentation.capture";}))
-        return fail("enabled geometry interpolation did not select the presenter");
+            [](const auto& plugin) {return plugin.id == "ape.presentation.capture";}) ||
+        std::none_of(geometry_plan.plugins.begin(),geometry_plan.plugins.end(),
+            [](const auto& plugin) {return plugin.id == "ape.presentation.unlocked-defaults";}))
+        return fail("enabled geometry interpolation did not select the presenter and the Unlocked Frames defaults (plugins: " + std::to_string(geometry_plan.plugins.size()) + (geometry_plan.errors.empty() ? std::string() : ", " + geometry_plan.errors.front()) + ")");
     if (!manager.set_feature_enabled("ape.enhancement.geometry-interpolation",
             "geometry-interpolation", false, &error)) return fail(error);
     if (!manager.set_feature_enabled(
