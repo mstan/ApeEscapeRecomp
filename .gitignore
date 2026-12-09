@@ -59,6 +59,7 @@ starvation_dump.jsonl
 
 # Diagnostic dumps from debug-server probes (root-level only; keep annotations/ tracked)
 /*.json
+!/recomplauncher.json
 /*.bmp
 /*.png
 

@@ -1,0 +1,44 @@
+{
+  "$schema": "https://recomplauncher.com/schema/recomplauncher.json",
+  "format": 1,
+  "name": "Ape Escape Recompiled",
+  "repo": "mstan/ApeEscapeRecomp",
+  "inputs": [
+    {
+      "id": "game",
+      "label": "Your Ape Escape disc image of the USA release (SCUS-94423): pick the .cue file with its .bin beside it, or a .chd.",
+      "help": "Don't convert it to a 2048-byte .iso: that drops the movie and audio sectors. OpenBIOS is included, so no console BIOS is needed.",
+      "formats": [{ "type": "file", "extensions": ["cue", "bin", "chd"] }],
+      "check": { "ids": ["SCUS-94423"] },
+      "dumps": [{ "name": "USA", "size": 432238800, "crc32": "c6f455bc" }]
+    }
+  ],
+  "start": {
+    "program": ["ApeEscapeRecomp.exe", "ApeEscapeRecomp-linux-x86_64.AppImage"],
+    "args": ["--disc", "{input:game}", "--memcard-dir", "{data}/memcards"],
+    "env": {
+      "APE_ESCAPE_RECOMP_DATA_DIR": "{data}",
+      "PSX_RESIDENT_CACHE": "{data}/cache",
+      "XDG_CACHE_HOME": "{data}/cache",
+      "PSXRECOMP_KEYBOARD_PROFILES_DIR": "{data}/keyboard-profiles"
+    }
+  },
+  "saves": ["{data}/memcards"],
+  "folders": {
+    "logs": [
+      { "path": "{install}/saves/diagnostics", "if": "{install}/ApeEscapeRecomp.exe" },
+      { "path": "{data}/saves/diagnostics" }
+    ],
+    "mods": [
+      { "path": "{install}/mods", "if": "{install}/ApeEscapeRecomp.exe" },
+      { "path": "{data}/mods" }
+    ]
+  },
+  "actions": [
+    { "id": "mods", "label": "Open Mods Folder", "open": "mods" }
+  ],
+  "system": {
+    "windows": { "version": "10" },
+    "linux": { "glibc": "2.38" }
+  }
+}
