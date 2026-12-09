@@ -26,7 +26,7 @@ allow_hd_textures = true
 
 [payload]
 start_here = "packaging/release/OPTIMIZATION_START_HERE.txt"
-files = ["README.md", "RELEASE_NOTES.md", {from="packaging/release/input.ini", to="input.ini"}]
+files = ["README.md", "RELEASE_NOTES.md", "recomplauncher.json", {from="packaging/release/input.ini", to="input.ini"}]
 
 [linux]
 desktop_file = "packaging/linux/io.github.mstan.ApeEscapeRecomp.desktop"
