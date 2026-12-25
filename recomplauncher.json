@@ -15,13 +15,14 @@
   ],
   "start": {
     "program": ["ApeEscapeRecomp.exe", "ApeEscapeRecomp-linux-x86_64.AppImage"],
-    "args": ["--disc", "{input:game}", "--memcard-dir", "{data}/memcards"],
+    "args": ["--no-launcher", "--disc", "{input:game}", "--memcard-dir", "{data}/memcards"],
     "env": {
       "APE_ESCAPE_RECOMP_DATA_DIR": "{data}",
       "PSX_RESIDENT_CACHE": "{data}/cache",
       "XDG_CACHE_HOME": "{data}/cache",
       "PSXRECOMP_KEYBOARD_PROFILES_DIR": "{data}/keyboard-profiles"
-    }
+    },
+    "opens": "game"
   },
   "saves": ["{data}/memcards"],
   "folders": {
