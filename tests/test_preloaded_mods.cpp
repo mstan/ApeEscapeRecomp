@@ -84,7 +84,7 @@ int main(int argc, char** argv) {
             return fail("manifest parse failed: " + error);
         }
     }
-    if (manifest_count != 6) return fail("expected six package manifests");
+    if (manifest_count != 7) return fail("expected seven package manifests");
 
     PSXRecompV4::mod_clear_plugins_for_tests();
     for (const char* id : {
@@ -93,6 +93,7 @@ int main(int argc, char** argv) {
              "ape.widescreen.adaptive",
              "ape.fmv.skip",
              "ape.gadgets.quick-select",
+             "ape.fix.analog-run",
              "ape.fix.prop-visibility",
              "ape.presentation.capture", "ape.presentation.unlocked-defaults",
              "ape.diagnostics",
@@ -105,24 +106,25 @@ int main(int argc, char** argv) {
     std::string error;
     if (!manager.scan(&error)) return fail("catalog scan failed: " + error);
     if (!manager.load_state(&error)) return fail("default state failed: " + error);
-    if (manager.packages().size() != 6)
-        return fail("expected six package families");
+    if (manager.packages().size() != 7)
+        return fail("expected seven package families");
 
     const auto default_plan = manager.resolve(kGameId, "", kDiscSha256);
     if (!default_plan.ok || !default_plan.writes.empty() ||
-        default_plan.plugins.size() != 4 ||
+        default_plan.plugins.size() != 5 ||
         default_plan.plugins[0].id != "ape.diagnostics" ||
         default_plan.plugins[1].id != "ape.fmv.skip" ||
         default_plan.plugins[2].id != "ape.widescreen.adaptive" ||
-        default_plan.plugins[3].id != "ape.fix.prop-visibility") {
-        return fail("default catalog did not enable recording, Skip FMVs, Fit to screen and prop visibility");
+        default_plan.plugins[3].id != "ape.fix.analog-run" ||
+        default_plan.plugins[4].id != "ape.fix.prop-visibility") {
+        return fail("default catalog did not enable recording, Skip FMVs, Fit to screen, Analog Run Fix and prop visibility");
     }
     if (!manager.set_feature_enabled("ape.diagnostics", "recording", false, &error))
         return fail(error);
     if (!manager.set_feature_enabled("ape.enhancement.geometry-interpolation",
             "geometry-interpolation", true, &error)) return fail(error);
     const auto geometry_plan = manager.resolve(kGameId, "", kDiscSha256);
-    if (!geometry_plan.ok || geometry_plan.plugins.size() != 5 ||
+    if (!geometry_plan.ok || geometry_plan.plugins.size() != 6 ||
         std::none_of(geometry_plan.plugins.begin(),geometry_plan.plugins.end(),
             [](const auto& plugin) {return plugin.id == "ape.presentation.capture";}) ||
         std::none_of(geometry_plan.plugins.begin(),geometry_plan.plugins.end(),
@@ -149,7 +151,7 @@ int main(int argc, char** argv) {
             return fail(error);
         }
         const auto plan = manager.resolve(kGameId, "", kDiscSha256);
-        if (!plan.ok || plan.plugins.size() != 2 ||
+        if (!plan.ok || plan.plugins.size() != 3 ||
             plan.plugins.front().id != plugin ||
             plan.plugins.back().id != "ape.fix.prop-visibility") {
             return fail(std::string("wrong widescreen plugin for ") + choice);
@@ -174,7 +176,7 @@ int main(int argc, char** argv) {
      * plugin-count assertion passes either way while the patch does nothing.
      */
     const auto quick_select_plan = manager.resolve(kGameId, "", kDiscSha256);
-    if (!quick_select_plan.ok || quick_select_plan.plugins.size() != 2 ||
+    if (!quick_select_plan.ok || quick_select_plan.plugins.size() != 3 ||
         quick_select_plan.plugins.front().id != "ape.gadgets.quick-select" ||
         quick_select_plan.plugins.back().id != "ape.fix.prop-visibility") {
         return fail("wrong Quick Gadget Select plugin plan");
@@ -197,6 +199,8 @@ int main(int argc, char** argv) {
             false, &error)) {
         return fail(error);
     }
+    if (!manager.set_feature_enabled("ape.fix.analog-run", "analog-run",
+            false, &error)) return fail(error);
     const auto disabled_plan = manager.resolve(kGameId, "", kDiscSha256);
     if (!disabled_plan.ok || !disabled_plan.writes.empty() ||
         disabled_plan.plugins.size() != 1 ||
@@ -204,7 +208,7 @@ int main(int argc, char** argv) {
         return fail("prop correction must remain enabled independently of enhancements");
 
     fs::remove_all(root, ec);
-    std::cout << "Ape Escape preloaded mods: 6 packages, default recording and prop visibility, "
+    std::cout << "Ape Escape preloaded mods: 7 packages, default recording, Analog Run Fix and prop visibility, "
                  "3 widescreen choices, retired interpolation absent, "
                  "Skip FMVs migrated from Settings, "
                  "Quick Gadget Select default-off with a declarative "
