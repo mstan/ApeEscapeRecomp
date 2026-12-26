@@ -83,6 +83,9 @@ The launcher's **Mods** page includes these bundled enhancements:
 - **PGXP** adds subpixel geometry and perspective-correct textures. Internal
   resolution, texture filtering and FMV filtering remain configurable in Settings.
 - **Skip FMVs** ends movies through the game's normal completion path.
+- **Analog Run Fix** keeps Spike running at full stick in every direction. The
+  original drops the run unless the stick reports a complete circle, which
+  current controllers often miss on diagonals. It defaults on.
 - **Quick Gadget Select**, contributed by mthsk, recreates the later Ape
   Escape quick gadget switching flow for the face-button gadget menu.
 

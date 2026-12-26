@@ -1,0 +1,23 @@
+format_version = 5
+id = "ape.fix.analog-run"
+version = "1.0.0"
+name = "Ape Escape Analog Run Fix"
+author = "mstan"
+description = "Keeps Spike running at full stick in every direction."
+resolver = "declarative"
+save_compatibility = "shared"
+
+[[target]]
+game_id = "SCUS-94423"
+disc_sha256 = "1ae17e78ebb8c782c7c1785b0a0bd7b0ee28235b8a0c83c8df887129899a852a"
+
+[[feature]]
+id = "analog-run"
+name = "Analog Run Fix"
+description = "The original game drops Spike out of his run unless the left stick reports a full 100% tilt, which current controllers often miss on diagonals. This runs from 85% tilt in any direction. Light tilt still walks. Off restores the original response."
+group = "Gameplay"
+default_enabled = true
+
+[[plugin]]
+feature = "analog-run"
+id = "ape.fix.analog-run"

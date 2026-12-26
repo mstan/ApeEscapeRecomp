@@ -1,5 +1,11 @@
 # Ape Escape release notes
 
+## v0.6.0 - Analog Run Fix
+
+- **Analog Run Fix** (Mods, on by default): Spike keeps running at full stick in every direction. The original game only runs at a complete 100% tilt, which many controllers miss on diagonals. Off gives the original behaviour. (#49)
+- **Unlocked Frames** and **Geometry Interpolation** (Mods, optional): smoother motion on fast screens. The game's own speed is unchanged.
+- Settings and native memory cards are kept. Save states are specific to their game build.
+
 ## v0.5.11 ? shared cross-platform packaging
 
 Windows and Linux public/playtest packages use the shared release command. The title keeps its AppImage identity and writable data folder, and the old duplicate packagers are removed. Both channels retain experimental netplay disabled, Input Recording on by default with saved Off honored, and the optional diagnostic display off. Native memory cards and player settings are preserved.

@@ -82,6 +82,8 @@ mod_instruction_sites = [
     "0x8001FB10",
     # gadgets s4 r2 (PSX_X_INTERP_PUNCH_RIBBON): Magic Punch ribbon quad complete (0x8006F8AC draw loop).
     "0x8006F960",
+    # Analog Run Fix (ape_analog_run_plugin.c): left-stick class/magnitude copy into the player's input block.
+    "0x80060C20",
 ]
 
 [runtime]
