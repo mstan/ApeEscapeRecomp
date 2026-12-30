@@ -16,7 +16,7 @@ id = "geometry-interpolation"
 name = "Smooth frame rate (geometry interpolation)"
 description = "Shows smooth in-between frames up to your display's refresh rate on Vulkan (OpenGL stays at 60 FPS). Gameplay keeps its original timing. Scenes that can't be smoothed play as normal. Changes apply on the next start."
 group = "Display"
-default_enabled = false
+default_enabled = true
 
 [[option]]
 feature = "geometry-interpolation"

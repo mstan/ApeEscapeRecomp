@@ -42,7 +42,7 @@ own legally obtained assets.
 Important files:
 
 - `game.toml`: runtime / recompiler / video / controller / widescreen config.
-- `mods/preloaded/`: built-in, default-off mod packages shown by the launcher.
+- `mods/preloaded/` contains Ape Escape's built-in mods.
 - `seeds/`: Ghidra-derived function starts and game-specific seed data.
 Shared developer entry: `python psxrecomp/tools/title.py build --project-root . --mode release --disc ORIGINAL.cue --bios ORIGINAL_SCPH1001.BIN`.
 - `packaging/release.toml`: title identity and options for the shared release command.
@@ -69,7 +69,7 @@ so treat it as a very playable preview rather than a certified full playthrough.
 | FMV / audio | ✅ MDEC video + XA/SPU audio (auto-skip FMV optional) |
 | Mods | ✅ Built-in catalog with Ape-specific and framework-owned enhancements |
 | Widescreen 16:9 / 21:9 / Adaptive | ✅ Opt-in 16:9, 21:9, and live-window adaptive modes |
-| Geometry interpolation | Optional 60 FPS on OpenGL and Vulkan |
+| Geometry interpolation | Enabled by default at 60 FPS on OpenGL and Vulkan |
 | Full playthrough | ⚠️ Not yet verified end-to-end |
 
 ### Built-in mods
@@ -79,7 +79,10 @@ The launcher's **Mods** page includes these bundled enhancements:
 - **Ape Escape Widescreen** moves the existing game-specific enhancement out
   of generic Video settings. Its picker offers **16:9**, **21:9**, and
   **Adaptive** (live window aspect from 4:3 through 21:9).
-- **Geometry Interpolation** presents intermediate camera, model and terrain geometry at 60 FPS on OpenGL and Vulkan. It defaults off and keeps native presentation for unsupported scenes.
+- **Smooth frame rate (geometry interpolation)** starts at 60 FPS on OpenGL
+  and Vulkan. Vulkan also supports full or half display refresh. Unsupported
+  scenes retain their original timing. To turn smoothing off, open **Mods**
+  and disable it before starting the game. Your saved choice takes priority.
 - **PGXP** adds subpixel geometry and perspective-correct textures. Internal
   resolution, texture filtering and FMV filtering remain configurable in Settings.
 - **Skip FMVs** ends movies through the game's normal completion path.
