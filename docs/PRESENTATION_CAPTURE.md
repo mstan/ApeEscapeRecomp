@@ -1,7 +1,8 @@
 # Explicit presentation source capture
 
-`src/mods/ape_presentation_capture.cpp` supplies the default-off Geometry
-Interpolation package. Normal package activation starts 60 FPS presentation
+`src/mods/ape_presentation_capture.cpp` supplies the Geometry Interpolation
+package. It starts enabled at 60 FPS unless the player has saved another
+choice. Normal package activation starts interpolated presentation
 during the qualified gameplay phase. Retained-phase export and source
 diagnostics remain separate qualification commands.
 
@@ -104,8 +105,8 @@ Display-rate scheduling remains unimplemented.
 explicit packet lineage across submissions, multiple commands per node, rigid
 and world layouts, all quarter-turns, terrain indices, subdivision parents,
 bounded list rejection and reset.
-`ape_preloaded_mods_test` checks visible, default-off package selection and
-its normal presentation activation. Muted original-disc software/headless runs have
+`ape_preloaded_mods_test` checks that the package starts enabled, stays
+visible and respects saved Off. Muted original-disc software/headless runs have
 reached first-level gameplay and exercised these projection paths and packet
 transport without tuple rejection, invalid lists, overflow or failed token
 tagging. Partial and untracked polygons remain explicit. This does not establish

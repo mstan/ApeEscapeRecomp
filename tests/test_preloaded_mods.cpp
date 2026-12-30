@@ -45,10 +45,10 @@ int main(int argc, char** argv) {
         if (!PSXRecompV4::ModPackageManager::read_manifest(
                 source / "packages/ape.enhancement.geometry-interpolation/1.0.0/manifest.toml",
                 capture, &error)) return fail("capture manifest: " + error);
-        if (capture.features.size() != 1 || capture.features.front().default_enabled ||
+        if (capture.features.size() != 1 || !capture.features.front().default_enabled ||
             capture.features.front().channel != PSXRecompV4::ModChannel::Stable ||
             capture.features.front().hidden)
-            return fail("geometry interpolation must be visible, stable and default-off");
+            return fail("geometry interpolation must be visible, stable and enabled by default");
         const auto rate = std::find_if(capture.options.begin(), capture.options.end(),
             [](const auto& o) {return o.id == "frame_rate";});
         if (rate == capture.options.end() || rate->feature_id != "geometry-interpolation" ||
@@ -111,13 +111,15 @@ int main(int argc, char** argv) {
 
     const auto default_plan = manager.resolve(kGameId, "", kDiscSha256);
     if (!default_plan.ok || !default_plan.writes.empty() ||
-        default_plan.plugins.size() != 5 ||
+        default_plan.plugins.size() != 7 ||
         default_plan.plugins[0].id != "ape.diagnostics" ||
-        default_plan.plugins[1].id != "ape.fmv.skip" ||
-        default_plan.plugins[2].id != "ape.widescreen.adaptive" ||
-        default_plan.plugins[3].id != "ape.fix.analog-run" ||
-        default_plan.plugins[4].id != "ape.fix.prop-visibility") {
-        return fail("default catalog did not enable recording, Skip FMVs, Fit to screen, Analog Run Fix and prop visibility");
+        default_plan.plugins[1].id != "ape.presentation.capture" ||
+        default_plan.plugins[2].id != "ape.presentation.unlocked-defaults" ||
+        default_plan.plugins[3].id != "ape.fmv.skip" ||
+        default_plan.plugins[4].id != "ape.widescreen.adaptive" ||
+        default_plan.plugins[5].id != "ape.fix.analog-run" ||
+        default_plan.plugins[6].id != "ape.fix.prop-visibility") {
+        return fail("unexpected default catalog with geometry interpolation enabled");
     }
     if (!manager.set_feature_enabled("ape.diagnostics", "recording", false, &error))
         return fail(error);
@@ -132,6 +134,9 @@ int main(int argc, char** argv) {
         return fail("enabled geometry interpolation did not select the presenter and the Unlocked Frames defaults (plugins: " + std::to_string(geometry_plan.plugins.size()) + (geometry_plan.errors.empty() ? std::string() : ", " + geometry_plan.errors.front()) + ")");
     if (!manager.set_feature_enabled("ape.enhancement.geometry-interpolation",
             "geometry-interpolation", false, &error)) return fail(error);
+    if (!manager.save_state(&error) || !manager.load_state(&error)) return fail(error);
+    if (manager.feature_enabled("ape.enhancement.geometry-interpolation", "geometry-interpolation"))
+        return fail("saved Off must override the geometry interpolation default");
     if (!manager.set_feature_enabled(
             "ape.enhancement.skip-fmvs", "skip-fmvs", false, &error)) {
         return fail(error);
@@ -209,7 +214,7 @@ int main(int argc, char** argv) {
 
     fs::remove_all(root, ec);
     std::cout << "Ape Escape preloaded mods: 7 packages, default recording, Analog Run Fix and prop visibility, "
-                 "3 widescreen choices, retired interpolation absent, "
+                 "3 widescreen choices, geometry interpolation on by default, saved Off respected, "
                  "Skip FMVs migrated from Settings, "
                  "Quick Gadget Select default-off with a declarative "
                  "slingshot-block patch, stock guest code untouched by default\n";
